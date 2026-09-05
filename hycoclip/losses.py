@@ -332,6 +332,7 @@ def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_id
     return per_anchor.mean(), frac_masked, m_used, B_global
 
 
+@torch.autocast(device_type=_device_type, enabled=False)
 def entailment_loss(
     text_feats, image_feats, box_text_feats, box_image_feats, _curv,
     cfg: DictConfig = DEFAULT_ENTAILMENT_CFG,
@@ -376,6 +377,32 @@ def entailment_loss(
     """
     if cfg.negatives.mode not in ("none", "reversed", "batch"):
         raise ValueError(f"Unknown negatives.mode: {cfg.negatives.mode!r}")
+
+    # Force fp32 through the whole entailment path (aperture's arcsin, Xi
+    # ==oxy_angle's atan2/sinh-family ops, all the relu hinges) regardless of
+    # the encoder's own dtype under train.amp=True. The @torch.autocast(...,
+    # enabled=False) decorator above only stops *this* scope from casting
+    # ops down -- it does NOT retroactively upcast a tensor that arrives
+    # already fp16/bf16 (verified empirically: a downcast leaf tensor stays
+    # downcast through asin/norm/etc. even inside a nested
+    # autocast(dtype=float32, enabled=True) region, which is what every
+    # function in hycoclip/lorentz.py and the rest of this file uses -- that
+    # existing repo-wide pattern only protects a tensor that is already
+    # fp32 by the time it gets here). The explicit .float() below is what
+    # actually guarantees it.
+    text_feats = text_feats.float()
+    image_feats = image_feats.float()
+    box_text_feats = box_text_feats.float()
+    box_image_feats = box_image_feats.float()
+    _curv = _curv.float() if torch.is_tensor(_curv) else _curv
+    if all_image_feats is not None:
+        all_image_feats = all_image_feats.float()
+    if all_text_feats is not None:
+        all_text_feats = all_text_feats.float()
+    if all_box_image_feats is not None:
+        all_box_image_feats = all_box_image_feats.float()
+    if all_box_text_feats is not None:
+        all_box_text_feats = all_box_text_feats.float()
 
     if cfg.aperture.mode == "domain":
         # Domain mode has no separate global/local threshold: one annealed

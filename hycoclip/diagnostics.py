@@ -81,8 +81,15 @@ def saturation_fraction(rho: torch.Tensor, cfg: DictConfig) -> float:
     if mode == "meru":
         thresh = 2.0 * cfg.aperture.min_radius
     elif mode == "domain":
-        rho_min = cfg.aperture.get("rho_min", cfg.aperture.min_radius)
-        thresh = 1.01 * rho_min
+        # cfg.aperture.rho_min is guaranteed present in this branch (domain
+        # mode's own field, never optional) -- cfg.aperture.get("rho_min",
+        # cfg.aperture.min_radius) used to sit here, but a dict's .get()
+        # evaluates its default argument eagerly regardless of whether the
+        # key is missing, so it read cfg.aperture.min_radius (a meru-only
+        # field, absent by design in domain mode -- see
+        # entailment_cfg_field_usage) unconditionally and crashed with
+        # ConfigAttributeError on every domain-mode arm.
+        thresh = 1.01 * cfg.aperture.rho_min
     else:
         raise ValueError(f"Unknown aperture cfg.mode: {mode!r}")
     return (rho <= thresh).float().mean().item()

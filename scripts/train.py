@@ -12,6 +12,7 @@
 Train a HyCoCLIP, MERU or CLIP model based on parameters specified by a config file.
 """
 import argparse
+import json
 import time
 import random
 from pathlib import Path
@@ -291,6 +292,56 @@ def main(_A: argparse.Namespace):
 
             loss = output_dict["loss"]
 
+        # Every-step finite check. A single rank's own non-finite loss is
+        # all-reduced (MAX) across the group first: if only this check ran
+        # locally, one rank exiting here while the others proceed to
+        # scaler.scale(loss).backward() (DDP's gradient all-reduce) would
+        # hang the whole job waiting on a peer that already died. This adds
+        # one small collective per iteration on every rank, not just a
+        # failing one.
+        this_rank_bad = 0 if torch.isfinite(loss).item() else 1
+        bad_flag = torch.tensor([this_rank_bad], device=device)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(bad_flag, op=torch.distributed.ReduceOp.MAX)
+        if bad_flag.item() > 0:
+            model_module = model.module if isinstance(model, DistributedDataParallel) else model
+            dump = {
+                "iteration": iteration,
+                "rank": RANK,
+                "this_rank_loss_finite": not bool(this_rank_bad),
+                "loss": loss.item(),
+                "per_term_losses": {
+                    k: (v.item() if torch.is_tensor(v) else v)
+                    for k, v in output_dict["logging"].items()
+                },
+                "curv": model_module.curv.exp().item(),
+            }
+            if use_boxes:
+                was_training = model_module.training
+                model_module.eval()
+                try:
+                    with torch.no_grad():
+                        diag_summary, _ = diagnostics.run_diagnostics(
+                            model_module, [batch], tokenizer, device,
+                            entail_weight=_C.model.entail_weight, cfg=model_module.entailment_cfg,
+                            seed=_C.train.seed, step=iteration, total_steps=_C.train.num_iterations,
+                        )
+                    dump["entities"] = diag_summary["entities"]  # includes rho percentiles per entity
+                    dump["global"] = diag_summary["global"]  # includes domain_floor_hits/floor_total when applicable
+                except Exception as e:
+                    dump["diagnostics_error"] = repr(e)
+                if was_training:
+                    model_module.train()
+            dump_path = output_dir / f"nan_dump_iter{iteration}_rank{RANK}.json"
+            with open(dump_path, "w") as f:
+                json.dump(dump, f, indent=2, default=str)
+            logger.error(
+                f"Non-finite total loss detected at iteration {iteration} "
+                f"(this rank {RANK}: finite={not bool(this_rank_bad)}). "
+                f"Dumped diagnostics to {dump_path}. Exiting rather than training on through NaN/Inf."
+            )
+            raise SystemExit(1)
+
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
@@ -329,12 +380,31 @@ def main(_A: argparse.Namespace):
             was_training = diag_model.training
             diag_model.eval()
             diag_batches = [next(diag_loader_iter) for _ in range(_A.diagnostics_batches)]
+            # cfg/step/total_steps must be the model's REAL entailment_cfg
+            # and the actual training position -- omitting them silently
+            # falls back to run_diagnostics' default (meru, step=0), which
+            # never evaluates domain floor_hits/theta_max at all for a
+            # domain arm, and evaluates a meru arm's own theta_max schedule
+            # frozen at its step-0 value regardless of how far training has
+            # actually progressed.
             summary, _ = diagnostics.run_diagnostics(
                 diag_model, diag_batches, tokenizer, device,
-                entail_weight=_C.model.entail_weight, seed=_C.train.seed,
+                entail_weight=_C.model.entail_weight, cfg=diag_model.entailment_cfg,
+                seed=_C.train.seed, step=iteration, total_steps=_C.train.num_iterations,
             )
             if was_training:
                 diag_model.train()
+
+            if diag_model.entailment_cfg.aperture.mode == "domain":
+                floor_hits = summary["global"].get("domain_floor_hits", 0)
+                floor_total = summary["global"].get("domain_floor_total", 0)
+                if floor_hits > 0:
+                    logger.error(
+                        f"[domain floor] iteration {iteration}: floor_hits={floor_hits}/{floor_total} "
+                        f"(expected 0 on real data -- see hycoclip.losses.aperture's domain branch)"
+                    )
+                else:
+                    logger.info(f"[domain floor] iteration {iteration}: floor_hits=0/{floor_total} OK")
 
             for name, stats in summary["entities"].items():
                 for key, value in stats.items():
