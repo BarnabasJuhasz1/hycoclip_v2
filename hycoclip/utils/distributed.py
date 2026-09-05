@@ -153,7 +153,13 @@ def gather_across_processes(t: torch.Tensor) -> list[torch.Tensor]:
     Args:
         t: Tensor to gather across processes.
     """
-    world_size = dist.get_world_size()
+    # dist.get_world_size() raises if the default process group was never
+    # initialized (e.g. a single-process CPU run, scripts/train.py
+    # --num-gpus 0, which never calls dist.launch / init_process_group) --
+    # matches this module's own get_world_size()/get_rank() below, and its
+    # docstring's contract that these wrappers "do not raise exceptions in
+    # absence of multi-GPU or CPU mode."
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size == 1:
         return [t]
 

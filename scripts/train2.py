@@ -34,10 +34,13 @@ from loguru import logger
 from omegaconf import OmegaConf
 # from torch.cuda import amp
 import torch.amp as amp
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
 import hycoclip.utils.distributed as dist
+from hycoclip import diagnostics
 from hycoclip.config import LazyConfig, LazyFactory
+from hycoclip.data.webdataset_mapper import GroundedDatasetTarMapper, ImageTextWebDataset
 from hycoclip.tokenizer import Tokenizer
 from hycoclip.utils.checkpointing import CheckpointManager
 from hycoclip.utils.timer import Timer
@@ -77,6 +80,32 @@ parser.add_argument(
 parser.add_argument(
     "--log-period", type=int, default=100,
     help="Log to stdout/tensorboard periodically (only main process).",
+)
+parser.add_argument(
+    "--diagnostics-period", type=int, default=0,
+    help="Run hycoclip.diagnostics on a held-out batch every N iterations and "
+    "log to stdout/tensorboard (only main process). This training loop has no "
+    "literal epoch boundary (it streams TAR shards indefinitely), so this "
+    "period is the closest available stand-in for 'end of every epoch'. "
+    "Disabled (0) by default -- opt in explicitly since it adds held-out data "
+    "loading and a few extra forward passes. Only applies when the model was "
+    "built with use_boxes=True.",
+)
+parser.add_argument(
+    "--diagnostics-tarfiles", default=None,
+    help="Glob for held-out TAR shard(s) used by --diagnostics-period. "
+    "Defaults to the highest-indexed shard under the training dataset's own "
+    "tarfiles directory (HyCoCLIP's data pipeline has no official held-out "
+    "split, so this is a pragmatic stand-in, not a guarantee of held-out-ness).",
+)
+parser.add_argument(
+    "--diagnostics-batches", type=int, default=4,
+    help="Number of held-out batches to run per diagnostics snapshot.",
+)
+parser.add_argument(
+    "--diagnostics-batch-size", type=int, default=16,
+    help="Batch size for held-out diagnostics batches (kept small/independent "
+    "of --total-batch-size so diagnostics stay cheap).",
 )
 parser.add_argument(
     "--num-machines", type=int, default=1,
@@ -176,6 +205,41 @@ def main(_A: argparse.Namespace):
     dataloader_iter = iter(dataloader)
     timer = Timer(start_iteration + 1, total_iterations=_C.train.num_iterations)
 
+    # Optional periodic diagnostics (see hycoclip.diagnostics) on a held-out
+    # batch. Only meaningful for box-based models (image/image_box/text/
+    # text_box entities and their four entailment pairs).
+    diag_loader_iter = None
+    if _A.diagnostics_period > 0 and dist.is_main_process():
+        if not use_boxes:
+            logger.warning(
+                "--diagnostics-period is set but the model was built with "
+                "use_boxes=False; hycoclip.diagnostics requires box entities. "
+                "Diagnostics will be skipped."
+            )
+        else:
+            diag_tarfiles = _A.diagnostics_tarfiles
+            if diag_tarfiles is None:
+                import glob
+                tar_dir = os.path.dirname(_C.dataset.tarfiles[0])
+                diag_tarfiles = sorted(glob.glob(os.path.join(tar_dir, "*.tar")))[-1]
+                logger.warning(
+                    f"No --diagnostics-tarfiles given and HyCoCLIP has no "
+                    f"official held-out split; defaulting to the "
+                    f"highest-indexed shard: {diag_tarfiles}"
+                )
+            diag_dataset = ImageTextWebDataset(
+                tarfiles=diag_tarfiles,
+                mapper=GroundedDatasetTarMapper(),  # eval-style transform, no random-resized-crop
+                buffer_size=64,
+                initial_buffer_size=16,
+                seed=_C.train.seed,
+            )
+            diag_loader = torch.utils.data.DataLoader(
+                diag_dataset, batch_size=_A.diagnostics_batch_size, num_workers=0,
+                collate_fn=LazyFactory.safe_collate,
+            )
+            diag_loader_iter = iter(diag_loader)
+
     # if _A.fast_min_dist_estimation:
     #     from hycoclip import lorentz as L
         
@@ -248,7 +312,9 @@ def main(_A: argparse.Namespace):
                         output_dict = model(batch["image"].to(device),
                                             batch["box_image"].to(device),
                                             tokens,
-                                            box_tokens)
+                                            box_tokens,
+                                            step=iteration,
+                                            total_steps=_C.train.num_iterations)
                 else:
                     output_dict = model(batch["image"].to(device), tokens)
                     
@@ -314,6 +380,31 @@ def main(_A: argparse.Namespace):
         # Save checkpoint to disk.
         if iteration % _A.checkpoint_period == 0 and dist.is_main_process():
             checkpoint_manager.step(iteration)
+
+        # Run entailment-cone diagnostics on a held-out batch. Stands in for
+        # "end of every epoch" in this iteration-based streaming loop.
+        if diag_loader_iter is not None and iteration % _A.diagnostics_period == 0:
+            diag_model = model.module if isinstance(model, DistributedDataParallel) else model
+            was_training = diag_model.training
+            diag_model.eval()
+            diag_batches = [next(diag_loader_iter) for _ in range(_A.diagnostics_batches)]
+            summary, _ = diagnostics.run_diagnostics(
+                diag_model, diag_batches, tokenizer, device,
+                entail_weight=_C.model.entail_weight, seed=_C.train.seed,
+            )
+            if was_training:
+                diag_model.train()
+
+            for name, stats in summary["entities"].items():
+                for key, value in stats.items():
+                    tboard.add_scalar(f"diagnostics/{name}/{key}", value, iteration)
+            for name, stats in summary["pairs"].items():
+                for key, value in stats.items():
+                    if isinstance(value, (int, float)):
+                        tboard.add_scalar(f"diagnostics/{name}/{key}", value, iteration)
+            for key, value in summary["global"].items():
+                if value is not None:
+                    tboard.add_scalar(f"diagnostics/global/{key}", value, iteration)
 
     # Save the final checkpoint.
     if dist.is_main_process():

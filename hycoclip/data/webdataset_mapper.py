@@ -424,18 +424,43 @@ class GroundedDatasetTarMapper:
             T.ToTensor(),
         ],
         use_proposed_hierachies: bool = False,
+        seed: int = 0,
     ):
         """
         Args:
             image_transform: List of image transformations from torchvision.
             use_proposed_hierachies: Accepted for config compatibility.
+            seed: Seed for this mapper's own `random.Random` instance, used to
+                draw which box ("parent") each sample serves. Combined with
+                DataLoader worker id and DDP rank on first use so workers/ranks
+                don't all draw the same box sequence. NOTE: the checkpoint this
+                repo calls "M0" (hycoclip_vanila/checkpoint_00030000.pth) was
+                trained before this seeding existed, drawing boxes from
+                Python's unseeded global `random` module -- that box stream is
+                not reproducible from any seed. m1-m5 (and any re-run of m0)
+                will therefore be mutually identical under a shared seed, but
+                none of them can reproduce M0's exact box draws.
         """
         self.image_transform = T.Compose(image_transform)
         self.use_proposed_hierachies = use_proposed_hierachies
+        self.seed = seed
+        self._rng: random.Random | None = None
+
+    def _get_rng(self) -> random.Random:
+        # Built lazily on first __call__ rather than in __init__, since
+        # __init__ runs once in the main process before DataLoader workers
+        # are forked -- torch.utils.data.get_worker_info() only reports a
+        # real worker id from inside the worker process.
+        if self._rng is None:
+            worker_info = torch.utils.data.get_worker_info()
+            worker_id = worker_info.id if worker_info is not None else 0
+            rank = dist.get_rank()
+            self._rng = random.Random(self.seed + 1_000_003 * rank + worker_id)
+        return self._rng
 
     def __call__(self, dataset_dict: dict):
         num_boxes = int(dataset_dict["numparents.txt"])
-        random_box = random.randrange(num_boxes)
+        random_box = self._get_rng().randrange(num_boxes)
         return {
             "__key__": dataset_dict["__key__"],
             "image": self.image_transform(dataset_dict["child.jpg"]),

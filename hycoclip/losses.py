@@ -1,12 +1,541 @@
+import math
 import random
 
 import torch
 import torch.nn as nn
+from omegaconf import OmegaConf, DictConfig
 from hycoclip import lorentz as L
 
 _device_type = 'cuda' if torch.cuda.is_available() else 'cpu'
 _cast_dtype = torch.float32
 _enable_autocast = torch.cuda.is_available() and _device_type == 'cuda'
+
+# Pure infrastructure constants inherited unchanged from the pre-refactor
+# hycoclip_loss (the per-pair aperture-threshold multipliers, and
+# half_aperture's own epsilon) -- never part of the entailment ablation
+# design (never vary across arms, never something an experimenter chooses),
+# so they live here as code rather than as DictConfig fields an arm config
+# could omit and silently get defaulted for the wrong aperture mode. Only
+# read by aperture()'s/entailment_loss()'s meru branches.
+MERU_GLOBAL_THRESH = 0.7   # inter-modal pairs: text<->image, box_text<->box_image
+MERU_LOCAL_THRESH = 1.2    # intra-modal pairs: box_image<->image, box_text<->text
+MERU_HALF_APERTURE_EPS = 1e-6  # matches L.half_aperture's own default eps
+MERU_THRESH_BY_KIND = {"global_thresh": MERU_GLOBAL_THRESH, "local_thresh": MERU_LOCAL_THRESH}
+
+# Defaults reproduce the historical (pre-refactor) `hycoclip_loss` entailment
+# behaviour exactly: MERU-style half-aperture cones, and no negative-pair
+# term. Kept complete (every mode's fields present) for backward
+# compatibility with every OTHER caller of hycoclip_loss/entailment_loss
+# that doesn't pass an explicit entailment_cfg. The entailment-ablation
+# arm configs (configs/arms/) do NOT merge with this: each arm's
+# entailment_cfg must be self-sufficient for its OWN aperture.mode (only
+# min_radius for meru; only rho_min/theta_max_* for domain) so that
+# flipping .aperture.mode on an arm's cfg without also fixing its fields
+# raises immediately instead of silently pulling in one of THESE defaults
+# (see scripts/test_domain_aperture.py's mode-flip test).
+DEFAULT_ENTAILMENT_CFG: DictConfig = OmegaConf.create({
+    "aperture": {
+        "mode": "meru",
+        "min_radius": 0.1,
+        "rho_min": 0.4,
+        "theta_max_final": math.pi / 6,
+        "theta_max_warmup_frac": 0.15,
+    },
+    "negatives": {
+        "mode": "none",
+        "gamma": 0.1,
+        "lambda_neg": 0.0,
+        "lambda_neg_warmup_frac": 0.05,
+        "batch_mask_sim_threshold": None,
+        "batch_subsample_m": None,
+    },
+})
+
+
+def entailment_cfg_field_usage(cfg: DictConfig) -> dict[str, bool]:
+    """
+    Which `entailment_cfg` fields `aperture()`/`enforce_domain()`/
+    `entailment_loss()` actually read, for `cfg`'s CURRENT
+    `aperture.mode`/`negatives.mode`. A field mapped to `False` is present
+    in the config but not read for this mode combination -- e.g. `rho_min`
+    in a meru arm, `min_radius` in a domain arm, or any `negatives.*` field
+    beyond `mode` when `negatives.mode == "none"`.
+
+    (`eps`/`global_thresh`/`local_thresh` are not listed: they are plain
+    Python constants above, not config fields, precisely so there is
+    nothing here to be silently absent or defaulted.)
+
+    This is a static table keyed on the two mode fields, not a runtime
+    access trace: it is accurate as long as it is kept in sync with
+    `aperture()`, `enforce_domain()`, and `entailment_loss()` above, which
+    live in this same module.
+    """
+    ap_mode = cfg.aperture.mode
+    neg_mode = cfg.negatives.mode
+    neg_active = neg_mode in ("reversed", "batch")
+    return {
+        "aperture.mode": True,
+        "aperture.min_radius": ap_mode == "meru",
+        "aperture.rho_min": ap_mode == "domain",
+        "aperture.theta_max_final": ap_mode == "domain",
+        "aperture.theta_max_warmup_frac": ap_mode == "domain",
+        "negatives.mode": True,
+        "negatives.gamma": neg_active,
+        "negatives.lambda_neg": neg_active,
+        "negatives.lambda_neg_warmup_frac": neg_active,
+        "negatives.batch_mask_sim_threshold": neg_mode == "batch",
+        "negatives.batch_subsample_m": neg_mode == "batch",
+    }
+
+
+def theta_max_at(step: int, total_steps: int, cfg: DictConfig) -> float:
+    """
+    Domain-mode aperture angle schedule: linear anneal from `pi/2` down to
+    `cfg.theta_max_final`, over the first `cfg.theta_max_warmup_frac` of
+    `total_steps`. At `theta_max == pi/2` the domain aperture is exactly
+    `arcsin(rho_min / rho)`, i.e. MERU with `min_radius = rho_min / 2` -- so
+    training starts adjacent to the meru-mode regime. `cfg.rho_min` itself is
+    fixed from step 0 and never annealed (see `enforce_domain`).
+
+    A no-op (`pi/2`) whenever `cfg.mode != "domain"`.
+    """
+    if cfg.mode != "domain":
+        return math.pi / 2
+    warm = max(1, int(cfg.theta_max_warmup_frac * total_steps))
+    t = min(1.0, step / warm)
+    return (1.0 - t) * (math.pi / 2) + t * cfg.theta_max_final
+
+
+def k_eff(cfg: DictConfig, theta_max: float) -> float:
+    """
+    MERU-equivalent constant `0.5 * rho_min * sin(theta_max)`, for comparing
+    a domain-mode run against meru-mode's `K = min_radius` and for periodic
+    logging (see `hycoclip.diagnostics`).
+    """
+    return 0.5 * cfg.rho_min * math.sin(theta_max)
+
+
+def lambda_neg_at(step: int, total_steps: int, cfg: DictConfig) -> float:
+    """
+    Negative-term weight schedule: linear ramp from `0` up to `cfg.lambda_neg`
+    over the first `cfg.lambda_neg_warmup_frac` of `total_steps`.
+
+    A no-op (`0.0`) whenever `cfg.mode == "none"`.
+    """
+    if cfg.mode == "none":
+        return 0.0
+    warm = max(1, int(cfg.lambda_neg_warmup_frac * total_steps))
+    return cfg.lambda_neg * min(1.0, step / warm)
+
+
+def enforce_domain(x_space: torch.Tensor, curv, cfg: DictConfig) -> torch.Tensor:
+    """
+    Push every point's tangent-space norm out so its hyperbolic radius
+    `rho = sqrt(curv) * ||x_space||` is at least `cfg.rho_min`:
+
+        x <- x * (1 + (rho_min / sqrt(curv)) / ||x_space||)
+        => ||x||_new = ||x_space|| + rho_min / sqrt(curv)
+        => rho_new = sqrt(curv) * ||x||_new >= rho_min
+
+    A no-op whenever `cfg.mode != "domain"` -- every existing (meru-mode)
+    model and checkpoint is unaffected. Must be called exactly once, on the
+    space component AFTER alpha scaling and BEFORE `exp_map0`, so the
+    contrastive loss and the entailment loss see the same embeddings (see
+    `MERU.encode_image`/`encode_text` in `hycoclip/models2.py`). Uses
+    `L.safe_norm`, not `torch.norm`, so the gradient stays finite at
+    `x_space = 0`.
+
+    Args:
+        x_space: Tensor of shape `(B, D)`, space components in the tangent
+            space at the hyperboloid vertex, after alpha scaling.
+        curv: Positive scalar denoting negative hyperboloid curvature.
+        cfg: Aperture sub-config (`entailment.aperture.*`).
+    """
+    if cfg.mode != "domain":
+        return x_space
+    shift = cfg.rho_min / curv.sqrt()
+    return x_space * (1.0 + shift / L.safe_norm(x_space, keepdim=True))
+
+
+# Domain-mode floor-activation counters: how often aperture()'s domain
+# branch had to clamp `rho` up to `rho_min` (see aperture() below). Kept as
+# on-device tensors and incremented with plain tensor ops so this costs no
+# GPU sync on the hot path -- unlike a per-step `assert ...item() <= ...`
+# check, which would force one every forward call. Read (and reset) with
+# `read_and_reset_domain_floor_stats()`, meant to be called periodically
+# (e.g. once per diagnostics snapshot -- see `hycoclip.diagnostics`), not
+# every step. Process-local: under DDP each rank accumulates its own count.
+_domain_floor_hits = torch.zeros((), dtype=torch.long)
+_domain_floor_total = torch.zeros((), dtype=torch.long)
+
+
+def read_and_reset_domain_floor_stats() -> tuple[int, int]:
+    """
+    Read `(hits, total)` accumulated since the last call (or since process
+    start), then reset both counters to zero. The one `.item()` sync this
+    performs is intentionally not on the training hot path.
+    """
+    global _domain_floor_hits, _domain_floor_total
+    hits, total = _domain_floor_hits.item(), _domain_floor_total.item()
+    _domain_floor_hits.zero_()
+    _domain_floor_total.zero_()
+    return hits, total
+
+
+def aperture(x_space: torch.Tensor, curv, cfg: DictConfig, theta_max: float) -> torch.Tensor:
+    """
+    Compute the threshold value that an exterior angle is compared against in
+    the entailment hinge loss.
+
+    Args:
+        x_space: Space components of the parent vectors on the hyperboloid.
+        curv: Positive scalar denoting negative hyperboloid curvature.
+        cfg: Aperture sub-config (`entailment.aperture.*`), with field `mode`
+            in {"meru", "domain"}.
+        theta_max: In "meru" mode, a multiplier applied to the raw
+            half-aperture (e.g. the global/local aperture threshold). In
+            "domain" mode, the current aperture-angle cap itself (radians,
+            from `theta_max_at`) -- domain mode has no separate "unscaled"
+            aperture, `theta_max` bounds it directly via `sin(theta_max)`.
+    """
+    if cfg.mode == "meru":
+        return theta_max * L.half_aperture(
+            x_space, curv, min_radius=cfg.min_radius, eps=MERU_HALF_APERTURE_EPS
+        )
+    elif cfg.mode == "domain":
+        global _domain_floor_hits, _domain_floor_total
+        # x_space is expected to already have been through enforce_domain()
+        # (rho >= rho_min for any non-degenerate input). The clamp below is
+        # not "hiding" an out-of-range arcsin argument in the normal regime
+        # (it is a no-op whenever rho >= rho_min, which enforce_domain
+        # guarantees away from x_space == 0): it exists specifically for the
+        # x_space == 0 edge case, where enforce_domain cannot push rho up to
+        # rho_min (a zero vector has no direction to push along) -- there,
+        # flooring rho keeps arg == sin(theta_max) exactly (aper ==
+        # theta_max) with a finite, well-defined gradient, instead of
+        # asin() of an unbounded argument. Every activation is counted
+        # rather than asserted on, so it stays visible without a per-step
+        # GPU sync.
+        rho = curv.sqrt() * L.safe_norm(x_space)
+        s = math.sin(theta_max)
+        rho_floored = torch.clamp(rho, min=cfg.rho_min)
+        arg = s * cfg.rho_min / rho_floored
+
+        with torch.no_grad():
+            if _domain_floor_hits.device != rho.device:
+                _domain_floor_hits = _domain_floor_hits.to(rho.device)
+                _domain_floor_total = _domain_floor_total.to(rho.device)
+            _domain_floor_hits += (rho < cfg.rho_min).sum()
+            _domain_floor_total += rho.numel()
+
+        return torch.asin(arg)
+    else:
+        raise ValueError(f"Unknown aperture cfg.mode: {cfg.mode!r}")
+
+
+def negative_slack(mode: str, p: torch.Tensor, ch: torch.Tensor, curv, aperture_cfg: DictConfig, theta_max: float) -> torch.Tensor:
+    """
+    Negative-term "slack": a negative is active (contributes a positive
+    hinge) exactly when `slack < gamma`. Shared by `entailment_loss`'s
+    "reversed"/"batch" branches, `hycoclip.diagnostics` (active-fraction
+    logging), and `scripts/calibrate.py` (percentile-based gamma exploration
+    and the ||grad L_neg|| measurement) -- one formula, everywhere.
+
+        "reversed": Xi(ch, p) - aper(ch)                  , shape (B,)
+        "batch":    Xi(p_i, ch_j) - aper(p_i), j arbitrary , shape (B, B)
+                    (diagonal NOT masked here -- callers that want the
+                    B*(B-1) off-diagonal candidates mask it themselves,
+                    since what counts as a valid candidate differs by
+                    caller, e.g. calibrate.py wants it flattened,
+                    _batch_negative_term wants the 2D mask alongside a
+                    similarity/subsample mask.)
+    """
+    if mode == "reversed":
+        return L.oxy_angle(ch, p, curv) - aperture(ch, curv, aperture_cfg, theta_max)
+    elif mode == "batch":
+        Xi = L.pairwise_oxy_angle(p, ch, curv)  # (B, B); Xi[i, j] = angle at p_i towards ch_j
+        ap_p = aperture(p, curv, aperture_cfg, theta_max)  # (B,)
+        return Xi - ap_p[:, None]
+    else:
+        raise ValueError(f"Unknown negatives mode for negative_slack: {mode!r}")
+
+
+def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_idx: torch.Tensor, curv, cfg: DictConfig, theta_max: float):
+    """
+    `cfg.negatives.mode == "batch"`, one pair type:
+
+        L_neg_B(i) = mean_{j != self_idx[i], kept} relu(aper(p_i) + gamma - Xi(p_i, ch_j))
+
+    Argument order to `Xi` (`L.pairwise_oxy_angle`) is `(p_i, ch_j)` -- the
+    SAME direction as the positive term (unlike "reversed"): other samples'
+    children must fall outside p_i's cone.
+
+    `p_local` is this RANK's own local anchors, `(B_local, D)`; `ch_global`
+    is the ALL-GATHERED candidate pool, `(B_global, D)` -- the SAME
+    local-anchor / all-gathered-candidate pattern hycoclip_loss's own
+    contrastive logits use (`text_logits = -pairwise_dist(text_feats,
+    all_image_feats)`), so the negative pool is identical in size and
+    composition to what the positive (contrastive) term already draws from:
+    `B_global` is `total_batch_size`, not the per-GPU shard, independent of
+    world_size. `self_idx[i]` is the column of `ch_global` holding anchor
+    i's own true positive (mirrors `get_targets`: `local_i + rank *
+    B_local`), excluded as a candidate negative for itself -- NOT
+    necessarily the diagonal, since `p_local` and `ch_global` are generally
+    different shapes.
+
+    `L.pairwise_oxy_angle` builds the whole `(B_local, B_global)` matrix via
+    a matmul (`pairwise_inner`, `p @ ch.T`) -- the same pattern
+    `hycoclip_loss`'s own contrastive logits already use (`-L.pairwise_dist`)
+    -- so it never materializes a `(B_local, B_global, D)` intermediate
+    (~1.2 GB at B=768, D=512 for a naive per-pair broadcast-expand); no
+    manual row-chunking is needed (see scripts/calibrate.py's peak-memory
+    report for the real B=768 numbers).
+
+    Returns `(per_pair_loss, frac_masked_by_sim | None, m_used | None, B_global)`.
+    """
+    B_local, B_global = p_local.shape[0], ch_global.shape[0]
+    gamma = cfg.negatives.gamma
+
+    slack = negative_slack("batch", p_local, ch_global, curv, cfg.aperture, theta_max)  # (B_local, B_global)
+    viol = torch.clamp(gamma - slack, min=0)
+
+    cand_mask = torch.ones(B_local, B_global, dtype=torch.bool, device=p_local.device)
+    cand_mask.scatter_(1, self_idx.view(-1, 1), False)  # mask each anchor's own true positive
+    off_diag = cand_mask.sum().item()
+
+    frac_masked = None
+    if cfg.negatives.batch_mask_sim_threshold is not None:
+        # Same similarity convention as hycoclip_loss's own contrastive
+        # logits (-pairwise_dist): guards against penalizing a same-batch
+        # child that is actually a plausible positive for p_i (a false
+        # negative), by excluding (i, j) pairs that are already "close".
+        sim = -L.pairwise_dist(p_local, ch_global, curv)
+        cand_mask = cand_mask & (sim <= cfg.negatives.batch_mask_sim_threshold)
+        frac_masked = 1.0 - (cand_mask.sum().item() / max(1, off_diag))
+
+    m_used = None
+    if cfg.negatives.batch_subsample_m is not None:
+        m_used = min(cfg.negatives.batch_subsample_m, B_global - 1)
+        # Uniform random subsample per anchor row, vectorized (no hard-
+        # negative mining: candidates are ranked by random priority, never
+        # by violation magnitude). Invalid candidates get priority -1 so a
+        # valid one is always preferred; `cand_mask &` below then drops any
+        # selected index that was still invalid (only possible when a row
+        # has fewer than m_used valid candidates to begin with).
+        priority = torch.rand(B_local, B_global, device=p_local.device, dtype=slack.dtype).masked_fill(~cand_mask, -1.0)
+        _, idx = priority.topk(m_used, dim=1)
+        subsample_mask = torch.zeros_like(cand_mask).scatter_(1, idx, True)
+        cand_mask = cand_mask & subsample_mask
+
+    denom = cand_mask.sum(dim=1).clamp(min=1)  # MEAN over kept negatives, never sum
+    per_anchor = (viol * cand_mask).sum(dim=1) / denom
+    return per_anchor.mean(), frac_masked, m_used, B_global
+
+
+def entailment_loss(
+    text_feats, image_feats, box_text_feats, box_image_feats, _curv,
+    cfg: DictConfig = DEFAULT_ENTAILMENT_CFG,
+    step: int = 0, total_steps: int = 1,
+    all_image_feats=None, all_text_feats=None,
+    all_box_image_feats=None, all_box_text_feats=None, _rank: int = 0,
+):
+    """
+    HyCoCLIP entailment loss: text/box-text should entail their matching
+    image/box-image, and each box should entail its parent (whole) modality.
+
+    Args:
+        cfg: Entailment sub-config (`entailment.*`) with fields `aperture.*`
+            and `negatives.*`. `cfg.negatives.mode` must be in
+            {"none", "reversed", "batch"}.
+        step, total_steps: Current / total training steps. Used when
+            `cfg.aperture.mode == "domain"` to evaluate the `theta_max`
+            anneal schedule, and when `cfg.negatives.mode != "none"` to
+            evaluate the `lambda_neg` ramp; ignored otherwise, so the
+            defaults (0, 1) never change meru-mode / mode="none" behaviour.
+        all_image_feats, all_text_feats, all_box_image_feats,
+            all_box_text_feats, _rank: Required (must not be None) when
+            `cfg.negatives.mode == "batch"` -- the ALL-GATHERED (across DDP
+            processes) counterparts of image_feats/text_feats/
+            box_image_feats/box_text_feats, and this process's rank. Batch
+            negatives are drawn from these, not from `text_feats` etc.
+            themselves, so the negative pool matches hycoclip_loss's own
+            contrastive term (same feature set, size = total_batch_size,
+            independent of world_size) rather than silently shrinking to
+            the per-GPU local shard. Ignored (may be left None) for every
+            other mode.
+
+    Returns:
+        Dict with the four named positive-term components and their combined
+        `entailment_loss` (`L_pos`, unchanged baseline formula -- see
+        below), matching the historical `hycoclip_loss` logging. Plus
+        `K_eff` when `cfg.aperture.mode == "domain"`, and the four named
+        negative-term components, `negatives_loss` (`L_neg`) and `lambda_neg`
+        when `cfg.negatives.mode != "none"` (plus, for `mode == "batch"`,
+        `{pair}_neg_frac_masked` when `batch_mask_sim_threshold` is set and
+        `batch_subsample_m` when set).
+    """
+    if cfg.negatives.mode not in ("none", "reversed", "batch"):
+        raise ValueError(f"Unknown negatives.mode: {cfg.negatives.mode!r}")
+
+    if cfg.aperture.mode == "domain":
+        # Domain mode has no separate global/local threshold: one annealed
+        # angle caps every pair type (see reference entailment_loss()).
+        theta_max = theta_max_at(step, total_steps, cfg.aperture)
+        global_theta, local_theta = theta_max, theta_max
+    else:
+        theta_max = None
+        global_theta, local_theta = MERU_GLOBAL_THRESH, MERU_LOCAL_THRESH
+
+    _angle = L.oxy_angle(text_feats, image_feats, _curv)
+    _ap = aperture(text_feats, _curv, cfg.aperture, global_theta)
+    text_image_entailment_loss = torch.clamp(_angle - _ap, min=0).mean()
+
+    _box_angle = L.oxy_angle(box_text_feats, box_image_feats, _curv)
+    _box_ap = aperture(box_text_feats, _curv, cfg.aperture, global_theta)
+    box_text_image_entailment_loss = torch.clamp(_box_angle - _box_ap, min=0).mean()
+
+    _cross_image_angle = L.oxy_angle(box_image_feats, image_feats, _curv)
+    _box_image_ap = aperture(box_image_feats, _curv, cfg.aperture, local_theta)
+    cross_image_entailment_loss = torch.clamp(_cross_image_angle - _box_image_ap, min=0).mean()
+
+    _cross_text_angle = L.oxy_angle(box_text_feats, text_feats, _curv)
+    _box_text_ap = aperture(box_text_feats, _curv, cfg.aperture, local_theta)
+    cross_text_entailment_loss = torch.clamp(_cross_text_angle - _box_text_ap, min=0).mean()
+
+    # Positive term: UNCHANGED from the baseline. Same four relu(angle - aper)
+    # hinges, same 0.5*sum aggregation -- an existing M0 checkpoint was
+    # trained against exactly this, in every arm (meru or domain aperture,
+    # negatives on or off), so it must stay bit-identical.
+    total = 0.5 * (
+        text_image_entailment_loss
+        + box_text_image_entailment_loss
+        + cross_image_entailment_loss
+        + cross_text_entailment_loss
+    )
+
+    result = {
+        "text_image_entailment_loss": text_image_entailment_loss,
+        "box_text_image_entailment_loss": box_text_image_entailment_loss,
+        "cross_image_entailment_loss": cross_image_entailment_loss,
+        "cross_text_entailment_loss": cross_text_entailment_loss,
+        "entailment_loss": total,
+    }
+    if cfg.aperture.mode == "domain":
+        result["K_eff"] = k_eff(cfg.aperture, theta_max)
+
+    if cfg.negatives.mode == "reversed":
+        gamma = cfg.negatives.gamma
+        # L_neg_A = relu(aper(child) + gamma - Xi(child, parent)): argument
+        # order to oxy_angle is (child, parent), REVERSED relative to the
+        # positive term's Xi(parent, child) above -- the parent must not sit
+        # inside the child's cone (widened by gamma). oxy_angle itself is
+        # untouched, only called with swapped arguments.
+        #
+        # Deliberately NOT Ganea et al.'s published form
+        # max(0, gamma - max(0, Xi - aper)): that inner clip zeroes the
+        # gradient for a negative that is already strictly inside the cone
+        # (Xi - aper < 0) -- exactly the case a negative-pair loss exists to
+        # push back out. We drop the inner clip.
+        text_image_neg_loss = torch.clamp(
+            gamma - negative_slack("reversed", text_feats, image_feats, _curv, cfg.aperture, global_theta), min=0
+        ).mean()
+        box_text_image_neg_loss = torch.clamp(
+            gamma - negative_slack("reversed", box_text_feats, box_image_feats, _curv, cfg.aperture, global_theta), min=0
+        ).mean()
+        cross_image_neg_loss = torch.clamp(
+            gamma - negative_slack("reversed", box_image_feats, image_feats, _curv, cfg.aperture, local_theta), min=0
+        ).mean()
+        cross_text_neg_loss = torch.clamp(
+            gamma - negative_slack("reversed", box_text_feats, text_feats, _curv, cfg.aperture, local_theta), min=0
+        ).mean()
+
+        # sum_pairs mean(L_neg): a plain sum across the four pair types (no
+        # 0.5 factor -- that factor is specific to the positive term's
+        # existing baseline aggregation above, not part of this new term).
+        negatives_total = (
+            text_image_neg_loss
+            + box_text_image_neg_loss
+            + cross_image_neg_loss
+            + cross_text_neg_loss
+        )
+
+        result["text_image_neg_loss"] = text_image_neg_loss
+        result["box_text_image_neg_loss"] = box_text_image_neg_loss
+        result["cross_image_neg_loss"] = cross_image_neg_loss
+        result["cross_text_neg_loss"] = cross_text_neg_loss
+        result["negatives_loss"] = negatives_total
+        result["lambda_neg"] = lambda_neg_at(step, total_steps, cfg.negatives)
+
+    elif cfg.negatives.mode == "batch":
+        # L_neg_B(i) = mean_{j != self, kept} relu(aper(p_i) + gamma - Xi(p_i, ch_j)).
+        # Same (parent, child) argument order as the positive term (unlike
+        # "reversed"): other samples' children must fall outside p_i's cone.
+        #
+        # Negatives are drawn from the ALL-GATHERED tensors, not the local
+        # text_feats/image_feats/box_*_feats -- matching hycoclip_loss's own
+        # contrastive term, which computes its similarity matrix as local
+        # anchors against the all-gathered pool (`text_logits =
+        # -pairwise_dist(text_feats, all_image_feats)`). If this used the
+        # local-only tensors instead, the negative pool would silently
+        # shrink to the per-GPU shard (world_size-dependent) instead of the
+        # full total_batch_size the calibration in configs/arms/_frozen.py
+        # assumes.
+        if any(t is None for t in (all_image_feats, all_text_feats, all_box_image_feats, all_box_text_feats)):
+            raise ValueError(
+                "negatives.mode='batch' requires all_image_feats, all_text_feats, "
+                "all_box_image_feats, and all_box_text_feats (the DDP all-gathered "
+                "features) -- got at least one None. See hycoclip.models2.HyCoCLIP.forward."
+            )
+        B_local = text_feats.shape[0]
+        self_idx = torch.arange(B_local, device=text_feats.device) + _rank * B_local
+
+        # See _batch_negative_term for the (B_local, B_global) matrix
+        # construction, diagonal/similarity/subsample masking, and the
+        # "mean, never sum" normalisation.
+        text_image_neg_loss, ti_frac, m_used, b_eff_1 = _batch_negative_term(
+            text_feats, all_image_feats, self_idx, _curv, cfg, global_theta
+        )
+        box_text_image_neg_loss, bti_frac, _, b_eff_2 = _batch_negative_term(
+            box_text_feats, all_box_image_feats, self_idx, _curv, cfg, global_theta
+        )
+        cross_image_neg_loss, ci_frac, _, b_eff_3 = _batch_negative_term(
+            box_image_feats, all_image_feats, self_idx, _curv, cfg, local_theta
+        )
+        cross_text_neg_loss, ct_frac, _, b_eff_4 = _batch_negative_term(
+            box_text_feats, all_text_feats, self_idx, _curv, cfg, local_theta
+        )
+
+        # sum_pairs mean(L_neg): same plain-sum aggregation as "reversed".
+        negatives_total = (
+            text_image_neg_loss
+            + box_text_image_neg_loss
+            + cross_image_neg_loss
+            + cross_text_neg_loss
+        )
+
+        result["text_image_neg_loss"] = text_image_neg_loss
+        result["box_text_image_neg_loss"] = box_text_image_neg_loss
+        result["cross_image_neg_loss"] = cross_image_neg_loss
+        result["cross_text_neg_loss"] = cross_text_neg_loss
+        result["negatives_loss"] = negatives_total
+        result["lambda_neg"] = lambda_neg_at(step, total_steps, cfg.negatives)
+        # Effective negative-pool size per pair type -- log this and assert
+        # it equals total_batch_size at the training-script level (this
+        # function doesn't know the configured total_batch_size, only what
+        # it was actually handed).
+        result["batch_effective_B"] = {
+            "text_image": b_eff_1, "box_text_image": b_eff_2,
+            "cross_image": b_eff_3, "cross_text": b_eff_4,
+        }
+        if ti_frac is not None:
+            result["text_image_neg_frac_masked"] = ti_frac
+            result["box_text_image_neg_frac_masked"] = bti_frac
+            result["cross_image_neg_frac_masked"] = ci_frac
+            result["cross_text_neg_frac_masked"] = ct_frac
+        if m_used is not None:
+            result["batch_subsample_m"] = m_used
+
+    return result
 
 
 def get_targets(batch_size, device, rank):
@@ -88,11 +617,26 @@ def meru_loss(image_feats, text_feats, all_image_feats, all_text_feats, _curv, _
 #     }
 
 @torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)
-def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats, _curv, _rank, _scale, entail_weight=1.0):
+def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats, _curv, _rank, _scale, entail_weight=1.0, entailment_cfg=None, step=0, total_steps=1, all_box_image_feats=None, all_box_text_feats=None):
     """
     Computes the HyCoCLIP loss.
+
+    `step`/`total_steps` only matter when `entailment_cfg.aperture.mode ==
+    "domain"` (they drive the `theta_max` anneal) or `entailment_cfg.negatives.
+    mode == "reversed"` (they drive the `lambda_neg` ramp); ignored
+    otherwise, so the defaults never change meru-mode / mode="none"
+    behaviour. `all_box_image_feats`/`all_box_text_feats` (the DDP
+    all-gathered box features) are required (must not be None) when
+    `entailment_cfg.negatives.mode == "batch"`; unused (and fine to leave
+    None) otherwise -- see `entailment_loss`.
+
+    Total loss: `L_CLIP + entail_weight * L_pos [+ lambda_neg * L_neg]`, with
+    `L_pos` and `L_neg` (when present) always logged as separate scalars,
+    never folded into a single "entailment" number.
     """
-    
+    if entailment_cfg is None:
+        entailment_cfg = DEFAULT_ENTAILMENT_CFG
+
     # Compute logits for contrastive loss.
     image_logits = -L.pairwise_dist(image_feats, all_text_feats, _curv)
     text_logits = -L.pairwise_dist(text_feats, all_image_feats, _curv)
@@ -112,51 +656,62 @@ def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_
         + nn.functional.cross_entropy(_scale * box_text_logits, targets)
     )
 
-    # Hyperbolic entailment loss: text should entail matching image.
-    _angle = L.oxy_angle(text_feats, image_feats, _curv)
-    _aperture = L.half_aperture(text_feats, _curv)
-
-    _box_angle = L.oxy_angle(box_text_feats, box_image_feats, _curv)
-    _box_aperture = L.half_aperture(box_text_feats, _curv)
-
-    _cross_image_angle = L.oxy_angle(box_image_feats, image_feats, _curv)
-    _box_image_aperture = L.half_aperture(box_image_feats, _curv)
-
-    _cross_text_angle = L.oxy_angle(box_text_feats, text_feats, _curv)
-    _box_text_aperture = L.half_aperture(box_text_feats, _curv)
-
-    # Hyperparameters for apertures
-    _global_aperture_thresh = 0.7   # inter-modal
-    _local_aperture_thresh = 1.2    # intra-modal
-
-    text_image_entailment_loss = torch.clamp(_angle - _global_aperture_thresh * _aperture, min=0).mean()
-    box_text_image_entailment_loss = torch.clamp(_box_angle - _global_aperture_thresh * _box_aperture, min=0).mean()
-    cross_image_entailment_loss = torch.clamp(_cross_image_angle - _local_aperture_thresh * _box_image_aperture, min=0).mean()
-    cross_text_entailment_loss = torch.clamp(_cross_text_angle - _local_aperture_thresh * _box_text_aperture, min=0).mean()
-
-    entailment_loss = 0.5 * (
-        text_image_entailment_loss 
-        + box_text_image_entailment_loss 
-        + cross_image_entailment_loss 
-        + cross_text_entailment_loss
+    # Hyperbolic entailment loss: text/box-text should entail matching
+    # image/box-image, and boxes should entail their parent modality.
+    entailment = entailment_loss(
+        text_feats, image_feats, box_text_feats, box_image_feats, _curv,
+        entailment_cfg, step=step, total_steps=total_steps,
+        all_image_feats=all_image_feats, all_text_feats=all_text_feats,
+        all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
+        _rank=_rank,
     )
 
     loss = contrastive_loss
-    loss = loss + entail_weight * entailment_loss
+    loss = loss + entail_weight * entailment["entailment_loss"]
 
-    return {
-        "loss": loss,
-        "logging": {
-            "contrastive_loss": contrastive_loss,
-            "text_image_entailment_loss": text_image_entailment_loss,
-            "box_text_image_entailment_loss": box_text_image_entailment_loss,
-            "cross_image_entailment_loss": cross_image_entailment_loss,
-            "cross_text_entailment_loss": cross_text_entailment_loss,
-            "entailment_loss": entailment_loss,
-            "logit_scale": _scale,
-            "curv": _curv,
-        },
+    logging = {
+        "contrastive_loss": contrastive_loss,
+        "text_image_entailment_loss": entailment["text_image_entailment_loss"],
+        "box_text_image_entailment_loss": entailment["box_text_image_entailment_loss"],
+        "cross_image_entailment_loss": entailment["cross_image_entailment_loss"],
+        "cross_text_entailment_loss": entailment["cross_text_entailment_loss"],
+        "entailment_loss": entailment["entailment_loss"],
+        "logit_scale": _scale,
+        "curv": _curv,
     }
+    if "K_eff" in entailment:
+        logging["K_eff"] = entailment["K_eff"]
+
+    # Only touches `loss` when negatives are actually enabled: for
+    # mode="none" this whole block is skipped (not just multiplied by a
+    # lambda_neg of 0), so there is no extra floating-point op that could
+    # perturb the baseline total even by a rounding hair.
+    if "negatives_loss" in entailment:
+        loss = loss + entailment["lambda_neg"] * entailment["negatives_loss"]
+        logging["text_image_neg_loss"] = entailment["text_image_neg_loss"]
+        logging["box_text_image_neg_loss"] = entailment["box_text_image_neg_loss"]
+        logging["cross_image_neg_loss"] = entailment["cross_image_neg_loss"]
+        logging["cross_text_neg_loss"] = entailment["cross_text_neg_loss"]
+        logging["negatives_loss"] = entailment["negatives_loss"]
+        logging["lambda_neg"] = entailment["lambda_neg"]
+        # mode == "batch" only:
+        if "text_image_neg_frac_masked" in entailment:
+            logging["text_image_neg_frac_masked"] = entailment["text_image_neg_frac_masked"]
+            logging["box_text_image_neg_frac_masked"] = entailment["box_text_image_neg_frac_masked"]
+            logging["cross_image_neg_frac_masked"] = entailment["cross_image_neg_frac_masked"]
+            logging["cross_text_neg_frac_masked"] = entailment["cross_text_neg_frac_masked"]
+        if "batch_subsample_m" in entailment:
+            logging["batch_subsample_m"] = entailment["batch_subsample_m"]
+        # NOTE: entailment["batch_effective_B"] (a dict of 4 ints, one per
+        # pair type) is deliberately NOT copied into `logging` here: every
+        # other value in `logging` is a scalar/tensor that train.py formats
+        # with f"{value:.3f}", which a dict value would break. It stays
+        # available on `entailment` itself (see entailment_loss's
+        # docstring) for direct callers/tests; HyCoCLIP.forward logs and
+        # asserts it separately (trivial to derive from the all-gathered
+        # tensors' own .shape[0], no need to round-trip it through here).
+
+    return {"loss": loss, "logging": logging}
 
 
 @torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)

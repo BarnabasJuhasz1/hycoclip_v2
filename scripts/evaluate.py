@@ -12,6 +12,8 @@ Evaluate a trained model using implementations from `hycoclip.evaluation` module
 from __future__ import annotations
 
 import argparse
+import json
+import os
 
 import torch
 from omegaconf import OmegaConf
@@ -27,6 +29,10 @@ _AA = parser.add_argument
 _AA("--config", help="Path to an evaluation config file (.py)")
 _AA("--checkpoint-path", help="Path to checkpoint of a trained HyCoCLIP/MERU/CLIP model.")
 _AA("--train-config", help="Path to train config (.yaml/py) for given checkpoint.")
+_AA("--output-json", default=None,
+    help="Write results_dict as JSON here (e.g. for scripts/compare_arms.py "
+         "to read). Defaults to 'eval_<config-basename>.json' next to "
+         "--checkpoint-path.")
 
 
 def main(_A: argparse.Namespace):
@@ -63,6 +69,17 @@ def main(_A: argparse.Namespace):
 
     logger.info(f"copypaste: {_A.checkpoint_path}")
     logger.info(f"\ncopypaste below:\n{header}\n{numbers}")
+
+    output_json = _A.output_json
+    if output_json is None:
+        config_name = os.path.splitext(os.path.basename(_A.config))[0]
+        if not config_name.startswith("eval_"):
+            config_name = f"eval_{config_name}"
+        output_json = os.path.join(os.path.dirname(_A.checkpoint_path), f"{config_name}.json")
+    serializable = {k: (v.item() if torch.is_tensor(v) else float(v)) for k, v in results_dict.items()}
+    with open(output_json, "w") as f:
+        json.dump(serializable, f, indent=2)
+    logger.info(f"Wrote results_dict to {output_json}")
 
 
 if __name__ == "__main__":

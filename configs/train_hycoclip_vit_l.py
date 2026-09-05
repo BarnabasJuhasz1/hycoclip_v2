@@ -38,6 +38,7 @@ dataset = L(ImageTextWebDataset)(
             ),
             L(T.ToTensor)(),
         ],
+        seed="${...train.seed}",
     ),
     buffer_size=4000,
     seed="${..train.seed}",

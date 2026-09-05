@@ -828,6 +828,28 @@ def poincare_to_lorentz(x: Tensor, curv: float | Tensor = 1.0, eps: float = 1e-6
     return _output
 
 
+@torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)
+def safe_norm(x: Tensor, keepdim: bool = False, eps: float = 1e-6) -> Tensor:
+    """
+    Norm of `x` computed as `sqrt(sum(x^2) + eps^2)`. Unlike `torch.norm`,
+    this is finite (and has a finite gradient) everywhere, including exactly
+    at `x = 0` -- `torch.norm` has a NaN gradient there, which would
+    propagate into the encoder wherever this is used inline (e.g.
+    `enforce_domain` in `hycoclip/losses.py`). Slightly over-estimates the
+    true norm; the difference is only material when `||x|| << eps`, which
+    does not arise from real encoder outputs.
+
+    Args:
+        x: Tensor of shape `(..., D)`.
+        keepdim: Whether to keep the reduced last dimension.
+        eps: Small float number, see above.
+
+    Returns:
+        Tensor of shape `(...,)` (or `(..., 1)` if `keepdim=True`).
+    """
+    return torch.sqrt((x * x).sum(dim=-1, keepdim=keepdim) + eps * eps)
+
+
 ##### DICTIONARY OF FUNCTIONS #####
 hyperbolic_metric_functions = {
     'pairwise_inner': pairwise_inner,

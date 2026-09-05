@@ -14,6 +14,8 @@ import math
 from functools import partial
 
 import torch
+from loguru import logger
+from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from torch.nn import functional as F
 
@@ -440,7 +442,8 @@ class MERU(CLIPBaseline):
         use_hierarchies: bool = False,
         pixel_mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
         pixel_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
-        loss_fn="meru_loss"
+        loss_fn="meru_loss",
+        entailment_cfg: DictConfig | None = None,
     ):
         """
         Un-documented args are same as `CLIPBaseline`.
@@ -449,6 +452,14 @@ class MERU(CLIPBaseline):
             curv_init: Positive scalar that denotes negative Hyperboloid curvature.
             learn_curv: Whether to learn the curvature parameter during training.
             entail_weight: Weight for the entailment loss component.
+            entailment_cfg: Entailment sub-config (`aperture.*`, `negatives.*`).
+                Defaults to `losses.DEFAULT_ENTAILMENT_CFG` (meru mode), which
+                reproduces this model's historical behaviour exactly. When
+                `entailment_cfg.aperture.mode == "domain"`, `encode_image`/
+                `encode_text` apply `losses.enforce_domain` once, right after
+                alpha scaling and before `exp_map0`, so the contrastive loss
+                and the entailment loss see identically domain-shifted
+                embeddings.
         """
         super().__init__(
             visual=visual,
@@ -471,6 +482,37 @@ class MERU(CLIPBaseline):
             "min": math.log(curv_init / 10),
         }
         self.entail_weight = entail_weight
+        self._logged_batch_effective_B = False
+        # Used AS-IS when given -- deliberately NOT merged with
+        # DEFAULT_ENTAILMENT_CFG. eps/global_thresh/local_thresh are plain
+        # Python constants in hycoclip.losses (never config fields), so a
+        # complete config for a given aperture.mode only ever needs
+        # {mode, min_radius} (meru) or {mode, rho_min, theta_max_final,
+        # theta_max_warmup_frac} (domain) -- and omitting the OTHER mode's
+        # fields is deliberate: if aperture.mode is ever flipped on an
+        # existing entailment_cfg without also fixing its fields, the first
+        # read of the now-missing field raises immediately (OmegaConf's
+        # struct mode) instead of silently pulling in a merged default meant
+        # for a different arm. See scripts/test_domain_aperture.py's
+        # mode-flip test.
+        self.entailment_cfg = entailment_cfg if entailment_cfg is not None else losses.DEFAULT_ENTAILMENT_CFG
+        logger.info("entailment_cfg field usage for this run (mode-inert fields are expected "
+                    "to be absent here -- shown as '<absent>' -- not silently defaulted):")
+        _absent = object()
+        for key, used in losses.entailment_cfg_field_usage(self.entailment_cfg).items():
+            value = OmegaConf.select(self.entailment_cfg, key, default=_absent)
+            value_str = "<absent>" if value is _absent else str(value)
+            logger.info(f"  {key:38s} = {value_str:12s} "
+                        f"{'[read]' if used else '[INERT -- not read for this mode]'}")
+        if self.entailment_cfg.aperture.mode == "domain" and loss_fn != "hycoclip_loss":
+            # enforce_domain() runs unconditionally in encode_image/encode_text
+            # below; every other loss_fn computes its own aperture straight
+            # from L.half_aperture (meru-only), which would silently desync
+            # from the domain-shifted embeddings. Fail loudly instead.
+            raise ValueError(
+                f"entailment_cfg.aperture.mode='domain' is only supported "
+                f"with loss_fn='hycoclip_loss' (got loss_fn={loss_fn!r})."
+            )
 
         # Learnable scalars to ensure that image/text features have an expected
         # unit norm before exponential map (at initialization).
@@ -502,6 +544,9 @@ class MERU(CLIPBaseline):
         # space of the Hyperboloid origin (which is Euclidean). Apply projection.
         if project:
             image_feats = image_feats * self.visual_alpha.exp()
+            # No-op unless entailment_cfg.aperture.mode == "domain"; see
+            # losses.enforce_domain and the class docstring.
+            image_feats = losses.enforce_domain(image_feats, self.curv.exp(), self.entailment_cfg.aperture)
             image_feats = L.exp_map0(image_feats, self.curv.exp()) # all functions in L are decorated with autocast
 
         return image_feats
@@ -519,6 +564,9 @@ class MERU(CLIPBaseline):
 
         if project:
             text_feats = text_feats * self.textual_alpha.exp()
+            # No-op unless entailment_cfg.aperture.mode == "domain"; see
+            # losses.enforce_domain and the class docstring.
+            text_feats = losses.enforce_domain(text_feats, self.curv.exp(), self.entailment_cfg.aperture)
             text_feats = L.exp_map0(text_feats, self.curv.exp()) # all functions in L are decorated with autocast
 
         return text_feats
@@ -866,7 +914,8 @@ class HyCoCLIP(MERU):
         pixel_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
         loss_fn="hycoclip_loss",
         repulsion_weight: float = 0.1,
-        repulsion_r0: float = 0.5
+        repulsion_r0: float = 0.5,
+        entailment_cfg: DictConfig | None = None,
     ):
         """
         Un-documented args are same as `MERU`.
@@ -877,6 +926,7 @@ class HyCoCLIP(MERU):
                 `*_repulsion_poly` losses.
             repulsion_r0: Target minimum norm below which repulsion kicks in,
                 only used by the `*_repulsion_poly` losses.
+            entailment_cfg: See `MERU.__init__`.
         """
         # Set before `super().__init__()`: it resolves `loss_fn` through this
         # class's `get_loss_fn`, which needs these already in place.
@@ -893,7 +943,8 @@ class HyCoCLIP(MERU):
                         use_hierarchies=False,
                         pixel_mean=pixel_mean,
                         pixel_std=pixel_std,
-                        loss_fn=loss_fn)
+                        loss_fn=loss_fn,
+                        entailment_cfg=entailment_cfg)
     
         assert use_boxes, "HyCoCLIP requires box images and texts to function."
 
@@ -911,13 +962,21 @@ class HyCoCLIP(MERU):
 
     def forward(
         self, images: torch.Tensor, box_images: torch.Tensor,
-        tokens: list[torch.Tensor], box_tokens: list[torch.Tensor]
+        tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
+        step: int = 0, total_steps: int = 1,
     ) -> dict[str, torch.Tensor]:
         """
         Args:
             images: Image batch in BCHW format, with pixel values in `[0, 1]`.
             tokens: List of tensors, each containing text tokens. Tensors may have
                 variable length (they will be padded internally).
+            step, total_steps: Current / total training steps -- forwarded to
+                the loss for entailment_cfg's domain theta_max anneal and
+                negatives lambda_neg ramp (see hycoclip.losses.entailment_loss).
+                Defaults (0, 1) reproduce meru/mode="none" behaviour exactly;
+                a real training script must pass the actual iteration /
+                num_iterations for domain or reversed/batch arms to anneal
+                correctly instead of running frozen at their step-0 values.
         """
         with torch.no_grad():
             # Clamp scaling factors such that they do not up-scale the feature norms.
@@ -948,14 +1007,50 @@ class HyCoCLIP(MERU):
         all_image_feats = torch.cat(all_image_feats, dim=0)
         all_text_feats = torch.cat(all_text_feats, dim=0)
 
+        # negatives.mode == "batch" draws its negative pool from the SAME
+        # all-gathered feature set the contrastive loss above uses (local
+        # anchor x all-gathered candidates) -- otherwise it would silently
+        # fall back to this rank's local shard, making the arm depend on
+        # GPU count and desyncing it from the calibration in
+        # configs/arms/_frozen.py (calibrated at world_size=1, where local
+        # == global). L_CLIP itself never gathers box features (its own box
+        # terms compare box_image/box_text, still local, against
+        # all_text_feats/all_image_feats) -- these two extra gathers exist
+        # specifically so the box_text_image negatives pair also gets a
+        # total_batch_size-sized pool, not because L_CLIP needs them.
+        all_box_image_feats = all_box_text_feats = None
+        if self.entailment_cfg.negatives.mode == "batch":
+            all_box_image_feats = torch.cat(dist.gather_across_processes(box_image_feats), dim=0)
+            all_box_text_feats = torch.cat(dist.gather_across_processes(box_text_feats), dim=0)
+
+            if not self._logged_batch_effective_B:
+                world_size = dist.get_world_size()
+                effective_B = {
+                    "text_image / cross_image (all_image_feats)": all_image_feats.shape[0],
+                    "cross_text (all_text_feats)": all_text_feats.shape[0],
+                    "box_text_image (all_box_image_feats)": all_box_image_feats.shape[0],
+                }
+                logger.info(f"[negatives.mode=batch] effective negative-pool size B "
+                            f"(world_size={world_size}, local batch={image_feats.shape[0]}):")
+                for name, b in effective_B.items():
+                    logger.info(f"  {name}: B={b}")
+                    assert b == world_size * image_feats.shape[0], (
+                        f"effective B ({b}) for {name!r} does not equal "
+                        f"world_size * local_batch_size "
+                        f"({world_size} * {image_feats.shape[0]} = {world_size * image_feats.shape[0]}); "
+                        f"the DDP gather is not producing the expected global batch."
+                    )
+                self._logged_batch_effective_B = True
+
         # Compute all necessary loss components. All the loss functions in losses.py
         # are decorated with autocast to force a higher precision.
         loss = self.loss_fn(
             image_feats, text_feats, box_image_feats, box_text_feats,
             all_image_feats, all_text_feats, _curv, self._rank, _scale,
-            entail_weight=self.entail_weight
+            entail_weight=self.entail_weight, step=step, total_steps=total_steps,
+            all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
         )
-        
+
         return loss
     
     def forward_with_extra_samples(
@@ -1186,7 +1281,10 @@ class HyCoCLIP(MERU):
         Returns the loss function based on the provided name.
         """
         if loss_fn_name == "hycoclip_loss":
-            return losses.hycoclip_loss
+            # Bind entailment_cfg so the loss uses the exact same aperture
+            # mode (and, in domain mode, the same rho_min) that encode_image/
+            # encode_text already applied via enforce_domain.
+            return partial(losses.hycoclip_loss, entailment_cfg=self.entailment_cfg)
         elif loss_fn_name == "chordclip_loss":
             return losses.chordclip_loss
         elif loss_fn_name == "hycoclip_deep_loss":
