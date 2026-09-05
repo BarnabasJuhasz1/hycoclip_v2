@@ -1341,6 +1341,10 @@ class HyCoCLIP_Re_Weight(MERU):
             return partial(losses.hyco_reweight_loss_repulsion_poly,
                            repulsion_weight=self.repulsion_weight,
                            repulsion_r0=self.repulsion_r0)
+        elif loss_fn_name == "hyco_reweight_loss_per_sample_repulsion_poly":
+            return partial(losses.hyco_reweight_loss_per_sample_repulsion_poly,
+                           repulsion_weight=self.repulsion_weight,
+                           repulsion_r0=self.repulsion_r0)
         elif loss_fn_name == "hyco_reweight_slightly_smaller_K_loss":
             return losses.hyco_reweight_loss_slightly_smaller_K # FOR TESTING K
         elif loss_fn_name == "hyco_reweight_very_small_K_loss":
