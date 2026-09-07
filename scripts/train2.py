@@ -322,23 +322,18 @@ def main(_A: argparse.Namespace):
 
                 loss = output_dict["loss"]
 
-            # Every-step finite check. A single rank's own non-finite loss is
-            # all-reduced (MAX) across the group first: if only this check ran
-            # locally, one rank exiting here while the others proceed to
-            # scaler.scale(loss).backward() (DDP's gradient all-reduce) would
-            # hang the whole job waiting on a peer that already died. This adds
-            # one small collective per iteration on every rank, not just a
-            # failing one.
-            this_rank_bad = 0 if torch.isfinite(loss).item() else 1
-            bad_flag = torch.tensor([this_rank_bad], device=device)
-            if torch.distributed.is_initialized():
-                torch.distributed.all_reduce(bad_flag, op=torch.distributed.ReduceOp.MAX)
-            if bad_flag.item() > 0:
+            # Every-step finite check, purely local to this rank -- no new
+            # collective added to the per-iteration hot path. A lone rank
+            # exiting here while others proceed to scaler.scale(loss).backward()
+            # (DDP's gradient all-reduce) could hang the group on that later
+            # collective instead of exiting cleanly; deliberately not
+            # cross-rank-coordinated to avoid adding distributed communication
+            # to a training loop that had none here before.
+            if not torch.isfinite(loss).item():
                 model_module = model.module if isinstance(model, DistributedDataParallel) else model
                 dump = {
                     "iteration": iteration,
                     "rank": RANK,
-                    "this_rank_loss_finite": not bool(this_rank_bad),
                     "loss": loss.item(),
                     "per_term_losses": {
                         k: (v.item() if torch.is_tensor(v) else v)
@@ -366,8 +361,7 @@ def main(_A: argparse.Namespace):
                 with open(dump_path, "w") as f:
                     json.dump(dump, f, indent=2, default=str)
                 logger.error(
-                    f"Non-finite total loss detected at iteration {iteration} "
-                    f"(this rank {RANK}: finite={not bool(this_rank_bad)}). "
+                    f"Non-finite total loss detected at iteration {iteration} on rank {RANK}. "
                     f"Dumped diagnostics to {dump_path}. Exiting rather than training on through NaN/Inf."
                 )
                 raise SystemExit(1)

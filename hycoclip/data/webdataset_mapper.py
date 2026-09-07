@@ -444,18 +444,28 @@ class GroundedDatasetTarMapper:
         self.image_transform = T.Compose(image_transform)
         self.use_proposed_hierachies = use_proposed_hierachies
         self.seed = seed
+        # Captured here, in __init__ (the main process, before DataLoader
+        # workers are forked) -- NOT inside _get_rng(), which runs from
+        # inside a forked worker process. dist.get_rank() itself is a local,
+        # non-communicating lookup, but this process has already called
+        # dist.init_process_group()/moved a model to CUDA by the time this
+        # mapper is built, and touching any torch.distributed state from a
+        # process forked after CUDA/NCCL init is a documented hazard
+        # (background threads and locks inside that runtime are not
+        # preserved correctly across fork). Storing a plain int here avoids
+        # calling into torch.distributed from the worker side at all.
+        self._rank = dist.get_rank()
         self._rng: random.Random | None = None
 
     def _get_rng(self) -> random.Random:
         # Built lazily on first __call__ rather than in __init__, since
-        # __init__ runs once in the main process before DataLoader workers
-        # are forked -- torch.utils.data.get_worker_info() only reports a
-        # real worker id from inside the worker process.
+        # torch.utils.data.get_worker_info() only reports a real worker id
+        # from inside the worker process (unlike self._rank above, this has
+        # no distributed/CUDA dependency -- plain stdlib multiprocessing).
         if self._rng is None:
             worker_info = torch.utils.data.get_worker_info()
             worker_id = worker_info.id if worker_info is not None else 0
-            rank = dist.get_rank()
-            self._rng = random.Random(self.seed + 1_000_003 * rank + worker_id)
+            self._rng = random.Random(self.seed + 1_000_003 * self._rank + worker_id)
         return self._rng
 
     def __call__(self, dataset_dict: dict):

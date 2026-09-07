@@ -67,7 +67,7 @@ APERTURE_MERU = dict(mode="meru", min_radius=0.1)
 APERTURE_DOMAIN = dict(
     mode="domain",
     rho_min=0.4,
-    theta_max_final=0.5235987755982988,
+    theta_max_final=0.524,
     theta_max_warmup_frac=0.15,
 )
 
@@ -75,13 +75,13 @@ NEG_NONE = dict(mode="none")
 NEG_REVERSED = dict(
     mode="reversed",
     gamma=0.1,
-    lambda_neg=0.061126230082634646,
+    lambda_neg=0.061,
     lambda_neg_warmup_frac=0.05,
 )
 NEG_BATCH = dict(
     mode="batch",
     gamma=0.1,
-    lambda_neg=0.08107055231456024,
+    lambda_neg=0.081,
     lambda_neg_warmup_frac=0.05,
     batch_mask_sim_threshold=None,
     batch_subsample_m=None,
