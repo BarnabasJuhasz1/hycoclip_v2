@@ -28,7 +28,7 @@ from omegaconf import DictConfig, OmegaConf
 from hycoclip import lorentz as L
 from hycoclip.losses import (
     aperture, hycoclip_loss, k_eff, negative_slack, read_and_reset_domain_floor_stats,
-    theta_max_at, DEFAULT_ENTAILMENT_CFG, MERU_THRESH_BY_KIND,
+    resolve_pair_gamma, theta_max_at, DEFAULT_ENTAILMENT_CFG, MERU_THRESH_BY_KIND,
 )
 
 # The four entities every HyCoCLIP batch produces, named as requested.
@@ -142,12 +142,18 @@ def entity_stats(
 
 def pair_stats(
     parent_y: torch.Tensor, child_y: torch.Tensor, curv: torch.Tensor, cfg: DictConfig,
-    theta_max: float, generator: torch.Generator,
+    theta_max: float, generator: torch.Generator, pair_name: str | None = None,
 ) -> dict:
     """
     Per-pair-type entailment diagnostics for TRUE (parent, child) pairs
     aligned by batch index, using the same `aperture()` threshold the
     training loss applies to this pair type.
+
+    `pair_name` (one of `hycoclip.losses.NEG_PAIR_TYPES`) selects the
+    per-pair `negatives.gamma` when that field is a mapping; with the scalar
+    form it is unused. When this pair type's negative term is disabled
+    (per-pair gamma is `None`), `active_hinge_frac_neg` is `None` and
+    `neg_term_disabled` is `True`.
     """
     angle = L.oxy_angle(parent_y, child_y, curv)
     ap = aperture(parent_y, curv, cfg.aperture, theta_max)
@@ -170,6 +176,7 @@ def pair_stats(
 
     negatives_enabled = cfg.negatives.mode != "none"
     active_hinge_frac_neg = None
+    neg_term_disabled = False
     if negatives_enabled:
         # Realized negative-active fraction at this snapshot's gamma: how
         # much of the negative term is actually contributing gradient right
@@ -177,8 +184,11 @@ def pair_stats(
         # Expected trajectory over training: starts high (most pairs sit at
         # slack ~ 0 early on) and falls as radii separate -- a falling
         # active fraction is the negative term doing its job, not a bug.
-        gamma = cfg.negatives.gamma
-        if cfg.negatives.mode == "reversed":
+        gamma = resolve_pair_gamma(cfg.negatives, pair_name) if pair_name is not None else cfg.negatives.gamma
+        if gamma is None:
+            # per-pair gamma == null: this pair type's negative term is off.
+            neg_term_disabled = True
+        elif cfg.negatives.mode == "reversed":
             slack = negative_slack("reversed", parent_y, child_y, curv, cfg.aperture, theta_max)
             active_hinge_frac_neg = (slack < gamma).float().mean().item()
         elif cfg.negatives.mode == "batch":
@@ -193,6 +203,7 @@ def pair_stats(
         "active_hinge_frac_pos": active_hinge_frac_pos,
         "active_hinge_frac_neg": active_hinge_frac_neg,
         "negatives_enabled": negatives_enabled,
+        "neg_term_disabled": neg_term_disabled,
         "satisfaction_rate_true": satisfaction_rate_true,
         "satisfaction_rate_random": satisfaction_rate_random,
         "radial_ordering_accuracy": radial_ordering_accuracy,
@@ -290,7 +301,7 @@ def run_diagnostics(
         # caps every pair type (mirrors hycoclip.losses.entailment_loss).
         theta_max = domain_theta_max if cfg.aperture.mode == "domain" else MERU_THRESH_BY_KIND[thresh_field]
         pair_summary[pair_name] = pair_stats(
-            feats[parent_key], feats[child_key], curv, cfg, theta_max, generator
+            feats[parent_key], feats[child_key], curv, cfg, theta_max, generator, pair_name=pair_name
         )
 
     global_summary = {

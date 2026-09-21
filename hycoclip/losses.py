@@ -52,6 +52,39 @@ DEFAULT_ENTAILMENT_CFG: DictConfig = OmegaConf.create({
 })
 
 
+# The four parent->child pair types the "reversed"/"batch" negative terms
+# evaluate, in the fixed order entailment_loss's branches run them.
+NEG_PAIR_TYPES: tuple[str, ...] = ("text_image", "box_text_image", "cross_image", "cross_text")
+
+
+def resolve_pair_gamma(neg_cfg: DictConfig, pair_name: str):
+    """
+    Resolve `negatives.gamma` for one pair type. `gamma` is either
+
+      * a single float -- the historical form, applied to all four pair
+        types, or
+      * a per-pair mapping keyed by `NEG_PAIR_TYPES`, where an entry may be
+        a float, or `None` (YAML `null`) to switch that pair type's negative
+        term OFF entirely: it then contributes no loss and no gradient and
+        is reported as structurally inactive. (m6 uses this for
+        `cross_image`: its Xi ~= 91-93 deg is never containable -- arcsin
+        caps the aperture at 90 deg and box_image ~= full_image in GRIT --
+        so a live term there is dead weight.)
+
+    Returns a float, or `None` meaning "this pair's negative term is
+    disabled".
+    """
+    gamma = neg_cfg.gamma
+    if isinstance(gamma, (DictConfig, dict)):
+        if pair_name not in gamma:
+            raise ValueError(
+                f"negatives.gamma is a per-pair mapping without an entry for "
+                f"{pair_name!r}; it must have all of {NEG_PAIR_TYPES}."
+            )
+        return gamma[pair_name]
+    return gamma
+
+
 def entailment_cfg_field_usage(cfg: DictConfig) -> dict[str, bool]:
     """
     Which `entailment_cfg` fields `aperture()`/`enforce_domain()`/
@@ -260,7 +293,7 @@ def negative_slack(mode: str, p: torch.Tensor, ch: torch.Tensor, curv, aperture_
         raise ValueError(f"Unknown negatives mode for negative_slack: {mode!r}")
 
 
-def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_idx: torch.Tensor, curv, cfg: DictConfig, theta_max: float):
+def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_idx: torch.Tensor, curv, cfg: DictConfig, theta_max: float, gamma=None):
     """
     `cfg.negatives.mode == "batch"`, one pair type:
 
@@ -292,9 +325,14 @@ def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_id
     report for the real B=768 numbers).
 
     Returns `(per_pair_loss, frac_masked_by_sim | None, m_used | None, B_global)`.
+
+    `gamma` defaults to `cfg.negatives.gamma` (the scalar form) when not
+    given -- direct callers/tests keep working unchanged. `entailment_loss`
+    passes the per-pair-resolved value explicitly (see `resolve_pair_gamma`).
     """
     B_local, B_global = p_local.shape[0], ch_global.shape[0]
-    gamma = cfg.negatives.gamma
+    if gamma is None:
+        gamma = cfg.negatives.gamma
 
     slack = negative_slack("batch", p_local, ch_global, curv, cfg.aperture, theta_max)  # (B_local, B_global)
     viol = torch.clamp(gamma - slack, min=0)
@@ -451,7 +489,6 @@ def entailment_loss(
         result["K_eff"] = k_eff(cfg.aperture, theta_max)
 
     if cfg.negatives.mode == "reversed":
-        gamma = cfg.negatives.gamma
         # L_neg_A = relu(aper(child) + gamma - Xi(child, parent)): argument
         # order to oxy_angle is (child, parent), REVERSED relative to the
         # positive term's Xi(parent, child) above -- the parent must not sit
@@ -463,18 +500,25 @@ def entailment_loss(
         # gradient for a negative that is already strictly inside the cone
         # (Xi - aper < 0) -- exactly the case a negative-pair loss exists to
         # push back out. We drop the inner clip.
-        text_image_neg_loss = torch.clamp(
-            gamma - negative_slack("reversed", text_feats, image_feats, _curv, cfg.aperture, global_theta), min=0
-        ).mean()
-        box_text_image_neg_loss = torch.clamp(
-            gamma - negative_slack("reversed", box_text_feats, box_image_feats, _curv, cfg.aperture, global_theta), min=0
-        ).mean()
-        cross_image_neg_loss = torch.clamp(
-            gamma - negative_slack("reversed", box_image_feats, image_feats, _curv, cfg.aperture, local_theta), min=0
-        ).mean()
-        cross_text_neg_loss = torch.clamp(
-            gamma - negative_slack("reversed", box_text_feats, text_feats, _curv, cfg.aperture, local_theta), min=0
-        ).mean()
+        #
+        # gamma is per-pair-resolved (see resolve_pair_gamma): a None entry
+        # switches that pair's term off (contributes a 0 with no grad).
+        _zero = text_feats.new_zeros(())
+        _neg_active = {}
+
+        def _reversed_term(pair_name, child, parent, theta):
+            g = resolve_pair_gamma(cfg.negatives, pair_name)
+            _neg_active[pair_name] = g is not None
+            if g is None:
+                return _zero
+            return torch.clamp(
+                g - negative_slack("reversed", child, parent, _curv, cfg.aperture, theta), min=0
+            ).mean()
+
+        text_image_neg_loss = _reversed_term("text_image", text_feats, image_feats, global_theta)
+        box_text_image_neg_loss = _reversed_term("box_text_image", box_text_feats, box_image_feats, global_theta)
+        cross_image_neg_loss = _reversed_term("cross_image", box_image_feats, image_feats, local_theta)
+        cross_text_neg_loss = _reversed_term("cross_text", box_text_feats, text_feats, local_theta)
 
         # sum_pairs mean(L_neg): a plain sum across the four pair types (no
         # 0.5 factor -- that factor is specific to the positive term's
@@ -492,6 +536,7 @@ def entailment_loss(
         result["cross_text_neg_loss"] = cross_text_neg_loss
         result["negatives_loss"] = negatives_total
         result["lambda_neg"] = lambda_neg_at(step, total_steps, cfg.negatives)
+        result["negatives_active_pairs"] = _neg_active
 
     elif cfg.negatives.mode == "batch":
         # L_neg_B(i) = mean_{j != self, kept} relu(aper(p_i) + gamma - Xi(p_i, ch_j)).
@@ -516,23 +561,38 @@ def entailment_loss(
         B_local = text_feats.shape[0]
         self_idx = torch.arange(B_local, device=text_feats.device) + _rank * B_local
 
-        # See _batch_negative_term for the (B_local, B_global) matrix
-        # construction, diagonal/similarity/subsample masking, and the
-        # "mean, never sum" normalisation.
-        text_image_neg_loss, ti_frac, m_used, b_eff_1 = _batch_negative_term(
-            text_feats, all_image_feats, self_idx, _curv, cfg, global_theta
+        # gamma is per-pair-resolved (see resolve_pair_gamma). A None entry
+        # switches that pair type's negative term off entirely -- no
+        # _batch_negative_term call, a 0 with no gradient, b_eff / frac_masked
+        # left None, and negatives_active_pairs[pair] == False (m6 does this
+        # for cross_image). See _batch_negative_term for the
+        # (B_local, B_global) matrix construction, diagonal/similarity/
+        # subsample masking, and the "mean, never sum" normalisation.
+        _zero = text_feats.new_zeros(())
+        _neg_active = {}
+
+        def _batch_term(pair_name, p_local, ch_global, theta):
+            g = resolve_pair_gamma(cfg.negatives, pair_name)
+            _neg_active[pair_name] = g is not None
+            if g is None:
+                return _zero, None, None, None
+            return _batch_negative_term(p_local, ch_global, self_idx, _curv, cfg, theta, gamma=g)
+
+        text_image_neg_loss, ti_frac, m_used, b_eff_1 = _batch_term(
+            "text_image", text_feats, all_image_feats, global_theta
         )
-        box_text_image_neg_loss, bti_frac, _, b_eff_2 = _batch_negative_term(
-            box_text_feats, all_box_image_feats, self_idx, _curv, cfg, global_theta
+        box_text_image_neg_loss, bti_frac, _, b_eff_2 = _batch_term(
+            "box_text_image", box_text_feats, all_box_image_feats, global_theta
         )
-        cross_image_neg_loss, ci_frac, _, b_eff_3 = _batch_negative_term(
-            box_image_feats, all_image_feats, self_idx, _curv, cfg, local_theta
+        cross_image_neg_loss, ci_frac, _, b_eff_3 = _batch_term(
+            "cross_image", box_image_feats, all_image_feats, local_theta
         )
-        cross_text_neg_loss, ct_frac, _, b_eff_4 = _batch_negative_term(
-            box_text_feats, all_text_feats, self_idx, _curv, cfg, local_theta
+        cross_text_neg_loss, ct_frac, _, b_eff_4 = _batch_term(
+            "cross_text", box_text_feats, all_text_feats, local_theta
         )
 
-        # sum_pairs mean(L_neg): same plain-sum aggregation as "reversed".
+        # sum_pairs mean(L_neg): same plain-sum aggregation as "reversed"
+        # (disabled pair types contribute an exact 0 with no grad).
         negatives_total = (
             text_image_neg_loss
             + box_text_image_neg_loss
@@ -546,20 +606,21 @@ def entailment_loss(
         result["cross_text_neg_loss"] = cross_text_neg_loss
         result["negatives_loss"] = negatives_total
         result["lambda_neg"] = lambda_neg_at(step, total_steps, cfg.negatives)
+        result["negatives_active_pairs"] = _neg_active
         # Effective negative-pool size per pair type -- log this and assert
         # it equals total_batch_size at the training-script level (this
         # function doesn't know the configured total_batch_size, only what
-        # it was actually handed).
+        # it was actually handed). None for a disabled pair type.
         result["batch_effective_B"] = {
             "text_image": b_eff_1, "box_text_image": b_eff_2,
             "cross_image": b_eff_3, "cross_text": b_eff_4,
         }
-        if ti_frac is not None:
-            result["text_image_neg_frac_masked"] = ti_frac
-            result["box_text_image_neg_frac_masked"] = bti_frac
-            result["cross_image_neg_frac_masked"] = ci_frac
-            result["cross_text_neg_frac_masked"] = ct_frac
-        if m_used is not None:
+        if cfg.negatives.batch_mask_sim_threshold is not None:
+            for _pair, _f in (("text_image", ti_frac), ("box_text_image", bti_frac),
+                              ("cross_image", ci_frac), ("cross_text", ct_frac)):
+                if _f is not None:  # None == that pair type is disabled
+                    result[f"{_pair}_neg_frac_masked"] = _f
+        if cfg.negatives.batch_subsample_m is not None and m_used is not None:
             result["batch_subsample_m"] = m_used
 
     return result
@@ -721,12 +782,14 @@ def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_
         logging["cross_text_neg_loss"] = entailment["cross_text_neg_loss"]
         logging["negatives_loss"] = entailment["negatives_loss"]
         logging["lambda_neg"] = entailment["lambda_neg"]
-        # mode == "batch" only:
-        if "text_image_neg_frac_masked" in entailment:
-            logging["text_image_neg_frac_masked"] = entailment["text_image_neg_frac_masked"]
-            logging["box_text_image_neg_frac_masked"] = entailment["box_text_image_neg_frac_masked"]
-            logging["cross_image_neg_frac_masked"] = entailment["cross_image_neg_frac_masked"]
-            logging["cross_text_neg_frac_masked"] = entailment["cross_text_neg_frac_masked"]
+        # NOTE: entailment["negatives_active_pairs"] (a dict{pair: bool}) is
+        # NOT copied into `logging`, same reason as batch_effective_B below
+        # -- train.py formats every logging value with f"{v:.3f}".
+        # mode == "batch" only (per-pair keys absent for a disabled pair type):
+        for _k in ("text_image_neg_frac_masked", "box_text_image_neg_frac_masked",
+                   "cross_image_neg_frac_masked", "cross_text_neg_frac_masked"):
+            if _k in entailment:
+                logging[_k] = entailment[_k]
         if "batch_subsample_m" in entailment:
             logging["batch_subsample_m"] = entailment["batch_subsample_m"]
         # NOTE: entailment["batch_effective_B"] (a dict of 4 ints, one per

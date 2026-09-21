@@ -38,6 +38,7 @@ pyrightconfig.json
 venv/
 ENV/
 
+
 # Data (symlinks) directory, model checkpoints, tensorboard logs etc.
 datasets/
 datasets
@@ -66,3 +67,13 @@ Hierarchical_Experiments/
 # detached sub-repo
 VL-CheckList/
 
+# Temporary files
+scripts/cache_datasets.py
+*compare_arms.py
+scripts/test*
+grit_native*
+*smoke*
+output_validation/*
+proba.txt
+docs/*
+eval_zero*imagenet*

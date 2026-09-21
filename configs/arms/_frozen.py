@@ -1,88 +1,69 @@
-"""
-Shared, frozen entailment building blocks for the m0-m5 ablation arms
-(configs/arms/m{0..5}.py). Each arm sets ONLY
+"""Shared entailment building blocks for the m* and fixed/c* arms.
 
-    model.entailment_cfg = dict(aperture=<one of the APERTURE_* below>,
-                                 negatives=<one of the NEG_* below>)
+Each arm sets only `model.entailment_cfg = dict(aperture=..., negatives=...)`.
+entailment_cfg is used AS-IS (never merged with DEFAULT_ENTAILMENT_CFG), so a
+dict here must be complete for its own aperture.mode and nothing else.
 
-after importing dataset/model/optim/train unchanged from
-configs/train_hycoclip_vit_b.py (M0's actual training config). Two arms
-sharing a negatives mode (m2/m4 = reversed, m3/m5 = batch) both read their
-dict from the SAME lines below, so "identical gamma and lambda_neg across
-arms using the same mode" holds by construction -- edit gamma/lambda_neg
-here once, not per arm.
+gamma may be a scalar or a per-pair mapping; a None entry disables that pair
+type's negative term (hycoclip.losses.resolve_pair_gamma).
 
-Only the fields that vary per aperture mode are present (min_radius for
-meru; rho_min/theta_max_final/theta_max_warmup_frac for domain) -- eps,
-global_thresh, and local_thresh are NOT config fields: they are plain
-Python constants in hycoclip.losses (MERU_HALF_APERTURE_EPS,
-MERU_GLOBAL_THRESH, MERU_LOCAL_THRESH), read directly by the code, never
-part of this ablation's design. See hycoclip.losses.entailment_cfg_field_usage
-and hycoclip.models2.MERU.__init__'s startup log for which fields a given
-run actually reads. entailment_cfg is used AS-IS (never merged with
-hycoclip.losses.DEFAULT_ENTAILMENT_CFG), so a dict here must be complete for
-its own mode and nothing else -- flipping .aperture.mode on one of these
-without also swapping in the matching APERTURE_* raises immediately on the
-first missing field (scripts/test_domain_aperture.py::
-test_mode_flip_without_fields_raises).
+Calibration provenance -- scripts/calibrate_m6.py, 20x bs16 held-out, shard
+02050. gamma[pair] = 25th percentile of that pair's own off-diagonal batch
+slack; lambda_neg = 0.5 * lambda_pos(0.2) * median grad-norm ratio. JSON +
+histograms live next to each source checkpoint.
 
---------------------------------------------------------------------------
-Calibration provenance (gamma, lambda_neg):
+  block          cone     source ckpt        curv
+  NEG_BATCH      meru     M0 @30k            learned   gamma=0.1 fixed, not calibrated
+  NEG_REVERSED   meru     M0 @30k            learned   gamma=0.1 fixed, not calibrated
+  NEG_BATCH_M6   60 deg   M1 @20k            0.10      superseded -- see below
+  NEG_BATCH_30   30 deg   m5 @20k            0.10
+  NEG_BATCH_60   60 deg   m6 final           0.10      corrects M6's box_text_image
+  NEG_BATCH_C7   40 deg   fixed_c2 @20k      0.5
+  NEG_BATCH_C8   50 deg   fixed_c2 @20k      0.5
+  NEG_BATCH_C9   40 deg   fixed_c4 @20k      1.0
+  NEG_BATCH_C10  50 deg   fixed_c4 @20k      1.0
 
-  scripts/calibrate.py --checkpoint-path .../hycoclip_vanila/checkpoint_00030000.pth
-      --n-batches 50 --batch-size 16 --fixed-gamma 0.1
-      (run with OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 -- see calibrate.py's
-      docstring / the session notes on this sandbox's CPU-time ulimit)
+NEG_BATCH_M6 is kept unedited because output/training/m6 was trained with it;
+it is wrong going forward (box_text_image -0.0173 should be +0.1859, which
+left all four negative terms at ~0 from iter 3000 on). Use NEG_BATCH_60.
 
-  gamma = 0.1 for BOTH modes: FIXED, not calibrated. The percentile rule
-  (gamma at which 20/25/30% of negatives are active, pooled slack
-  distribution) was attempted and is ill-conditioned on M0 -- apertures are
-  saturated near pi/2 and radii are largely equal, collapsing the slack
-  distribution to a spike near zero. At N=50 (up from the N=4 batches this
-  was first tried on) the percentile curve is much better-behaved and no
-  longer strictly negative, but gamma=0.1 still lands close to the 30% mark,
-  not 20-25%:
-    reversed: 20% -> gamma=-0.0593, 25% -> gamma=-0.0007, 30% -> gamma=0.0894
-    batch:    20% -> gamma=-0.1474, 25% -> gamma=0.0008,  30% -> gamma=0.1270
-  gamma=0.1 is a chosen fixed margin, not the percentile rule's answer.
-
-  lambda_neg: measured directly on the M0 checkpoint (not "at init" -- every
-  attempt at init gave ~0% active negatives regardless of gamma, tripping
-  calibrate.py's <1%-active fallback every time, so init was skipped this
-  round per instruction) at gamma=0.1, lambda_pos=0.2 (= model.entail_weight):
-    reversed: ||grad L_pos||=1.49056  ||grad L_neg||=4.87699
-              active_frac=28.12%  lambda_neg=0.061126230082634646
-    batch:    ||grad L_pos||=1.49056  ||grad L_neg||=3.67719
-              active_frac=28.54%  lambda_neg=0.08107055231456024
-  calibrated_at: 2026-09-05T18:12:49 (reversed) / 2026-09-05T18:12:52 (batch)
-  Full percentile tables, IQR, and histograms:
-    .../hycoclip_vanila/calibration/  (N=50, the run these numbers are from)
-    .../hycoclip_vanila/calibration/small_run_n4_for_comparison/  (N=4, kept
-      for comparison -- lambda_neg moved appreciably between N=4 and N=50,
-      see that run's own YAML for its numbers)
---------------------------------------------------------------------------
+C7-C10 are calibrated at their own curvature. NEG_BATCH_30/60 are not (no
+checkpoint existed at the target c), so they are a starting margin: log the
+active-hinge fraction per pair type and re-calibrate if a live pair falls
+below 0.5%.
 """
 
-APERTURE_MERU = dict(mode="meru", min_radius=0.1)
-APERTURE_DOMAIN = dict(
-    mode="domain",
-    rho_min=0.4,
-    theta_max_final=0.524,
-    theta_max_warmup_frac=0.15,
-)
+APERTURE_MERU      = dict(mode="meru", min_radius=0.1)
+# theta_max_final in radians; K_eff = 0.5*rho_min*sin(theta_max_final).
+APERTURE_DOMAIN    = dict(mode="domain", rho_min=0.4, theta_max_final=0.524,  theta_max_warmup_frac=0.15)  # 30 deg, K_eff 0.100
+APERTURE_DOMAIN_40 = dict(mode="domain", rho_min=0.4, theta_max_final=0.6981, theta_max_warmup_frac=0.15)  # 40 deg, K_eff 0.129
+APERTURE_DOMAIN_50 = dict(mode="domain", rho_min=0.4, theta_max_final=0.8727, theta_max_warmup_frac=0.15)  # 50 deg, K_eff 0.153
+APERTURE_DOMAIN_60 = dict(mode="domain", rho_min=0.4, theta_max_final=1.0472, theta_max_warmup_frac=0.15)  # 60 deg, K_eff 0.173
 
 NEG_NONE = dict(mode="none")
-NEG_REVERSED = dict(
-    mode="reversed",
-    gamma=0.1,
-    lambda_neg=0.061,
-    lambda_neg_warmup_frac=0.05,
-)
-NEG_BATCH = dict(
-    mode="batch",
-    gamma=0.1,
-    lambda_neg=0.081,
-    lambda_neg_warmup_frac=0.05,
-    batch_mask_sim_threshold=None,
-    batch_subsample_m=None,
-)
+
+NEG_REVERSED = dict(mode="reversed", gamma=0.1, lambda_neg=0.061, lambda_neg_warmup_frac=0.05)
+
+NEG_BATCH = dict(mode="batch", gamma=0.1, lambda_neg=0.081, lambda_neg_warmup_frac=0.05,
+                 batch_mask_sim_threshold=None, batch_subsample_m=None)
+
+
+def _batch(gamma, lambda_neg):
+    return dict(mode="batch", gamma=gamma, lambda_neg=lambda_neg, lambda_neg_warmup_frac=0.10,
+                batch_mask_sim_threshold=None, batch_subsample_m=None)
+
+
+def _g(text_image, box_text_image, cross_text):
+    # cross_image is always disabled: Xi ~= 85-93 deg, arcsin caps aper at 90,
+    # and box_image ~= full_image in GRIT -- never containable at any gamma.
+    return dict(text_image=text_image, box_text_image=box_text_image,
+                cross_text=cross_text, cross_image=None)
+
+
+NEG_BATCH_M6  = _batch(_g(0.4119, -0.0173, 0.2790), 1.4553)
+NEG_BATCH_30  = _batch(_g(0.7603,  0.4494, 0.7464), 2.1180)
+NEG_BATCH_60  = _batch(_g(0.4692,  0.1859, 0.4085), 1.5963)
+NEG_BATCH_C7  = _batch(_g(0.8962,  0.6698, 0.9840), 1.3999)
+NEG_BATCH_C8  = _batch(_g(0.7617,  0.5108, 0.8250), 1.3223)
+NEG_BATCH_C9  = _batch(_g(1.0528,  0.7895, 1.2470), 1.1946)
+NEG_BATCH_C10 = _batch(_g(0.9219,  0.6323, 1.0884), 1.1386)
