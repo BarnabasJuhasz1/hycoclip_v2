@@ -41,6 +41,9 @@ _AA("--seed", type=int, default=0)
 _AA("--out", default=None, help="Report path (.txt). Default: <npz stem>_g1to4.txt next to the npz.")
 _AA("--r-violations", type=int, default=2000, help="Shuffle-null repetitions for Number 3.")
 _AA("--r-directed", type=int, default=10000, help="Shuffle-null repetitions for Number 4.")
+_AA("--mde-replicates", type=int, default=0,
+    help="Number 4: plant-and-repermute replicates for the minimum detectable "
+         "Delta_pair. 0 = off (power analysis is Appendix F.1, not the report).")
 _AA("--length-controls", action="store_true",
     help="Number 4: add the length-matched / length-residualized sensitivity checks.")
 
@@ -79,7 +82,8 @@ def main(_A):
     r1 = G1.build_report(npz)
     r2 = G2.build_report(npz)
     r3 = G3.build_report(npz, R=_A.r_violations, seed=_A.seed)
-    r4 = G4.build_report(npz, R=_A.r_directed, seed=_A.seed, length_controls=_A.length_controls)
+    r4 = G4.build_report(npz, R=_A.r_directed, seed=_A.seed, length_controls=_A.length_controls,
+                     mde_replicates=_A.mde_replicates)
 
     text = "\n\n".join([
         head,

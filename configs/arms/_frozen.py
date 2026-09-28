@@ -60,10 +60,59 @@ def _g(text_image, box_text_image, cross_text):
                 cross_text=cross_text, cross_image=None)
 
 
-NEG_BATCH_M6  = _batch(_g(0.4119, -0.0173, 0.2790), 1.4553)
-NEG_BATCH_30  = _batch(_g(0.7603,  0.4494, 0.7464), 2.1180)
-NEG_BATCH_60  = _batch(_g(0.4692,  0.1859, 0.4085), 1.5963)
-NEG_BATCH_C7  = _batch(_g(0.8962,  0.6698, 0.9840), 1.3999)
-NEG_BATCH_C8  = _batch(_g(0.7617,  0.5108, 0.8250), 1.3223)
-NEG_BATCH_C9  = _batch(_g(1.0528,  0.7895, 1.2470), 1.1946)
-NEG_BATCH_C10 = _batch(_g(0.9219,  0.6323, 1.0884), 1.1386)
+# --------------------------------------------------------------------------
+# gamma RE-DERIVED 2026-09-23 with the fixed hycoclip.lorentz.pairwise_oxy_angle.
+#
+# The bug (introduced in e53700243f9d55868a0579f3829e5d15256e7c90, fixed 2026-09-23):
+# pairwise_oxy_angle divided by ||x||^2 where oxy_angle divides by ||x||, so every
+# batch-mode Xi was wrong -- ~180 deg at ||x|| < 1, which made the hinge
+# relu(aper + gamma - Xi) identically 0 and left the batch-negative term DEAD.
+# Every gamma below was originally fit to that broken Xi. Regression test:
+# tests/test_lorentz_oxy_angle.py.
+#
+# BUGGY values, kept so the history is recoverable (same npz, same 25th
+# percentile, only the Xi implementation differs):
+#   NEG_BATCH_30   0.7638 / 0.4507 / 0.7477
+#   NEG_BATCH_60   0.4641 / 0.1761 / 0.3984
+#   NEG_BATCH_C7   0.9023 / 0.6744 / 0.9817      NEG_BATCH_C8   0.7682 / 0.5155 / 0.8222
+#   NEG_BATCH_C9   1.0602 / 0.7843 / 1.2449      NEG_BATCH_C10  0.9301 / 0.6265 / 1.0865
+#   (order: text_image / box_text_image / cross_text)
+#
+# lambda_neg: every lambda below was gradient-norm-matched through the BROKEN
+# Xi and is therefore stale -- recalibrate before reusing any of them.
+# --------------------------------------------------------------------------
+
+NEG_BATCH_M6  = _batch(_g(0.4119, -0.0173, 0.2790), 1.4553)   # UNCHANGED: what output/training/m6 actually ran
+NEG_BATCH_30  = _batch(_g(0.4687,  0.1666, 0.6263), 2.1180)   # gamma fixed; lambda STALE
+NEG_BATCH_60  = _batch(_g(0.3251,  0.0193, 0.3309), 1.5963)   # gamma fixed; lambda STALE
+NEG_BATCH_C7  = _batch(_g(0.9301,  0.7717, 0.9527), 1.3999)   # gamma fixed; lambda STALE
+NEG_BATCH_C8  = _batch(_g(0.7959,  0.6126, 0.7932), 1.3223)   # gamma fixed; lambda STALE
+NEG_BATCH_C9  = _batch(_g(1.0260,  0.8598, 1.0506), 1.1946)   # gamma fixed; lambda STALE
+NEG_BATCH_C10 = _batch(_g(0.8956,  0.7017, 0.8920), 1.1386)   # gamma fixed; lambda STALE
+
+
+# --------------------------------------------------------------------------
+# c11 / c12 -- the first arms with a WORKING batch-negative term (fixed Xi):
+#   * hard_k=16        mean over the 16 hardest negatives per anchor (of 767)
+#   * detach_aperture  omega = aper(p_i) detached inside L_neg only, so the
+#                      negative term moves Xi, never the parent's cone
+# gamma = 25th percentile of each pair's own off-diagonal slack; lambda_neg =
+# 0.5 * lambda_pos(0.2) * median ||grad L_pos|| / ||grad L_neg||, measured
+# WITH hard_k/detach (each held-out batch's anchors vs. the pooled 320
+# candidates, k scaled to the same hardest fraction as 16 of 767).
+# scripts/calibrate_m6.py --theta-max-final 1.0472 --rho-min 0.4 --hard-k 16
+#   --detach-aperture --n-batches 20 --batch-size 16 --seed 0 (shard 02050).
+#
+#  block          cone     source ckpt        curv
+#  NEG_BATCH_C11  60 deg   fixed_c4 @20k      1.0    _jobs/calib_c11/
+#  NEG_BATCH_C12  60 deg   fixed_c2 @20k      0.5    _jobs/calib_c12/
+#  NEG_BATCH_C15  60 deg   c14 @20k           2.0    _jobs/calib_c15/  (alpha-corrected)
+# --------------------------------------------------------------------------
+
+def _batch_hard(gamma, lambda_neg):
+    return dict(_batch(gamma, lambda_neg), hard_k=16, detach_aperture=True)
+
+
+NEG_BATCH_C11 = _batch_hard(_g(0.7728, 0.5526, 0.7413), 1.0900)   # grad ratio 10.90 (L_pos 22.22 / L_neg 2.04)
+NEG_BATCH_C12 = _batch_hard(_g(0.6682, 0.4577, 0.6419), 0.9015)   # grad ratio  9.01 (L_pos 16.49 / L_neg 1.83)
+NEG_BATCH_C15 = _batch_hard(_g(0.7353, 0.2867, 0.6790), 1.5229)   # grad ratio 15.23 (L_pos 30.61 / L_neg 2.01)

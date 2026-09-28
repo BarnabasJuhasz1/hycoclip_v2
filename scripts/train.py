@@ -193,6 +193,20 @@ def main(_A: argparse.Namespace):
     )
     start_iteration = checkpoint_manager.resume(model_only=False) if _A.resume else 0
 
+    # The scheduler's state (incl. its total steps) comes from the checkpoint.
+    # If `num_iterations` was raised to extend a run, re-warm the LR from the
+    # resume point instead of running the old cosine past its end. Skipped
+    # when resuming a run that is already on the extended schedule.
+    if start_iteration > 0 and scheduler.tsteps != _C.train.num_iterations:
+        rewarm_steps = _C.train.get("rewarm_steps", 2000)
+        rewarm_peak = _C.train.get("rewarm_peak_mult", 0.5)
+        logger.info(
+            f"Extending schedule {scheduler.tsteps} -> {_C.train.num_iterations} steps: "
+            f"re-warming from step {start_iteration} over {rewarm_steps} steps "
+            f"to {rewarm_peak} x base LR, then cosine to 0."
+        )
+        scheduler.rewarm(start_iteration, _C.train.num_iterations, rewarm_steps, rewarm_peak)
+
     # Create an iterator from dataloader to sample batches perpetually.
     dataloader_iter = iter(dataloader)
     timer = Timer(start_iteration + 1, total_iterations=_C.train.num_iterations)

@@ -372,7 +372,12 @@ def pairwise_oxy_angle(x: Tensor, y: Tensor, curv: float | Tensor = 1.0, eps: fl
     acos_numer = y_time + c_xyl * x_time # (1,512) + (256,512)*(256,1) -> (256,512)
     acos_denom = torch.sqrt(torch.clamp(c_xyl.square() - 1, min=eps))
 
-    acos_input = acos_numer / (x_norm_square[...,None] * acos_denom + eps)
+    # NOTE: x_norm_square.sqrt(), i.e. ||x||, NOT ||x||^2 -- this must match
+    # oxy_angle's denominator exactly. It read x_norm_square here until
+    # 2026-09-23, which made every pairwise exterior angle wrong (~180 deg at
+    # ||x|| < 1) and silently disabled every batch-negative term. See
+    # tests/test_lorentz_oxy_angle.py.
+    acos_input = acos_numer / (x_norm_square.sqrt()[..., None] * acos_denom + eps)
     acos_input = torch.clamp(acos_input, min=-1 + eps, max=1 - eps)
     _angle = torch.atan2(torch.sqrt(1 - acos_input * acos_input), acos_input)
 

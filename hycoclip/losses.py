@@ -118,6 +118,8 @@ def entailment_cfg_field_usage(cfg: DictConfig) -> dict[str, bool]:
         "negatives.lambda_neg_warmup_frac": neg_active,
         "negatives.batch_mask_sim_threshold": neg_mode == "batch",
         "negatives.batch_subsample_m": neg_mode == "batch",
+        "negatives.hard_k": neg_mode == "batch",
+        "negatives.detach_aperture": neg_mode == "batch",
     }
 
 
@@ -326,6 +328,18 @@ def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_id
 
     Returns `(per_pair_loss, frac_masked_by_sim | None, m_used | None, B_global)`.
 
+    Two optional knobs (both read with `.get`, so a cfg / checkpoint
+    config.yaml that predates them behaves exactly as before):
+
+      * `negatives.detach_aperture` (default False): use `aper(p_i).detach()`
+        here, so the negative term cannot shrink the parent's cone (omega)
+        by pulling p_i outward -- it can only move the angle Xi. The
+        positive term's aperture keeps its gradient.
+      * `negatives.hard_k` (default None): instead of the mean over every
+        kept candidate, take the mean over the `hard_k` candidates with the
+        LARGEST violation per anchor (hardest negatives), inactive ones
+        included as zeros. Applied after the similarity / subsample masks.
+
     `gamma` defaults to `cfg.negatives.gamma` (the scalar form) when not
     given -- direct callers/tests keep working unchanged. `entailment_loss`
     passes the per-pair-resolved value explicitly (see `resolve_pair_gamma`).
@@ -334,7 +348,11 @@ def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_id
     if gamma is None:
         gamma = cfg.negatives.gamma
 
-    slack = negative_slack("batch", p_local, ch_global, curv, cfg.aperture, theta_max)  # (B_local, B_global)
+    if cfg.negatives.get("detach_aperture", False):
+        Xi = L.pairwise_oxy_angle(p_local, ch_global, curv)  # (B_local, B_global)
+        slack = Xi - aperture(p_local, curv, cfg.aperture, theta_max).detach()[:, None]
+    else:
+        slack = negative_slack("batch", p_local, ch_global, curv, cfg.aperture, theta_max)  # (B_local, B_global)
     viol = torch.clamp(gamma - slack, min=0)
 
     cand_mask = torch.ones(B_local, B_global, dtype=torch.bool, device=p_local.device)
@@ -364,6 +382,15 @@ def _batch_negative_term(p_local: torch.Tensor, ch_global: torch.Tensor, self_id
         _, idx = priority.topk(m_used, dim=1)
         subsample_mask = torch.zeros_like(cand_mask).scatter_(1, idx, True)
         cand_mask = cand_mask & subsample_mask
+
+    hard_k = cfg.negatives.get("hard_k", None)
+    if hard_k is not None:
+        k = min(int(hard_k), B_global - 1)
+        # Rank by violation (detached: selection only, the gradient flows
+        # through viol itself); invalid candidates get -1 so a valid one --
+        # even with viol == 0 -- is always preferred.
+        _, idx = viol.detach().masked_fill(~cand_mask, -1.0).topk(k, dim=1)
+        cand_mask = cand_mask & torch.zeros_like(cand_mask).scatter_(1, idx, True)
 
     denom = cand_mask.sum(dim=1).clamp(min=1)  # MEAN over kept negatives, never sum
     per_anchor = (viol * cand_mask).sum(dim=1) / denom

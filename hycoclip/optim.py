@@ -43,9 +43,38 @@ class LinearWarmupCosineDecayLR(LambdaLR):
 
         self.tsteps = total_steps
         self.wsteps = warmup_steps
+        # Set by `rewarm` when a finished run is extended. These live in
+        # `__dict__`, so they are saved in (and restored from) the checkpoint.
+        self.rewarm_start = None
+        self.rewarm_wsteps = 0
+        self.rewarm_peak = 1.0
         super().__init__(optimizer, self._lr_multiplier, last_epoch)
 
+    def rewarm(self, start_step: int, total_steps: int, warmup_steps: int, peak_mult: float):
+        """
+        Extend a run past its original `total_steps`: from `start_step`, warm
+        up linearly from 0 to `peak_mult * base_lr` over `warmup_steps`, then
+        cosine-decay to 0 at the new `total_steps`.
+        """
+        assert start_step + warmup_steps < total_steps, "Rewarm must end before total steps."
+        self.tsteps = total_steps
+        self.rewarm_start = start_step
+        self.rewarm_wsteps = warmup_steps
+        self.rewarm_peak = peak_mult
+        # Refresh the optimizer's LR for the current step under the new schedule.
+        for group, base_lr in zip(self.optimizer.param_groups, self.base_lrs):
+            group["lr"] = base_lr * self._lr_multiplier(self.last_epoch)
+        self._last_lr = [group["lr"] for group in self.optimizer.param_groups]
+
     def _lr_multiplier(self, step: int) -> float:
+        if self.rewarm_start is not None and step >= self.rewarm_start:
+            step = step - self.rewarm_start
+            if step < self.rewarm_wsteps:
+                return self.rewarm_peak * step / float(max(1, self.rewarm_wsteps))
+            span = self.tsteps - self.rewarm_start - self.rewarm_wsteps
+            cos_factor = (step - self.rewarm_wsteps) / span
+            return max(0, self.rewarm_peak * math.cos(cos_factor * (math.pi / 2)) ** 2)
+
         if step < self.wsteps:
             # Linear warmup.
             multiplier = step / float(max(1, self.wsteps))

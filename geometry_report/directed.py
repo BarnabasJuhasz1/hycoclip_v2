@@ -64,9 +64,18 @@ def delta_pair_stat(radius: np.ndarray, parent_idx: np.ndarray, child_idx: np.nd
     # (marginal untouched); child_r is reindexed by the permutation (same
     # multiset of values, marginal untouched) -- only the (parent, child)
     # correspondence is randomized. See module docstring.
-    perm = np.argsort(rng.random((R, n)), axis=1)
-    child_r_null = child_r[perm]                     # (R, n)
-    null = np.mean(parent_r[None, :] < child_r_null, axis=1)
+    #
+    # Built in CHUNKS: the whole (R, n) permutation matrix is R*n*8 bytes twice
+    # over (random draw + argsort), which is ~800 MB at R=10000, n=5000 and gets
+    # the process OOM-killed. Only the per-permutation MEAN is needed, so the
+    # chunked form is numerically identical -- same rng, same draw order -- while
+    # capping peak memory at CHUNK*n. This is what lets the probe scale with n.
+    null = np.empty(R, dtype=np.float64)
+    chunk = max(1, min(R, int(2e7 // max(n, 1))))    # ~20M elements per chunk
+    for lo in range(0, R, chunk):
+        hi = min(lo + chunk, R)
+        perm = np.argsort(rng.random((hi - lo, n)), axis=1)
+        null[lo:hi] = np.mean(parent_r[None, :] < child_r[perm], axis=1)
     null_mean, null_std = float(null.mean()), float(null.std(ddof=1))
     delta = frac_correct - null_mean
     z = delta / null_std if null_std > 0 else (float("inf") if delta != 0 else 0.0)
@@ -75,6 +84,121 @@ def delta_pair_stat(radius: np.ndarray, parent_idx: np.ndarray, child_idx: np.nd
 
 
 Z_THRESH = 1.6   # matches the paper's own stated crossing point, and violations.py's Z_DETECT
+
+
+def simulate_mde(null_mean: float, null_std: float, n: int, z_thresh: float = Z_THRESH,
+                  power_target: float = 0.8, n_sims: int = 4000, seed: int = 0) -> dict:
+    """Monte Carlo minimum detectable effect at sample size n: the smallest
+    true ordering-rate increment `delta` (added on top of the null's own
+    rate) such that n independent Bernoulli(null_mean + delta) pair-outcomes
+    give |z| > z_thresh (z computed against the ALREADY-MEASURED null_mean/
+    null_std -- the real permutation null, not a re-derived one) in at least
+    `power_target` of `n_sims` simulated replicates.
+
+    Modeling assumption, stated plainly: this treats each pair's ordering
+    outcome as an independent Bernoulli draw and reuses the empirical
+    permutation null's std as the alternative distribution's std too (the
+    standard simplification in a proportion-test power calculation) --
+    it is NOT re-deriving a fresh permutation null per replicate (that would
+    require n independent probe-pair pools per simulated dataset, which
+    doesn't exist here). Reported as what it is: a simulated, not
+    closed-form, power calculation, under this stated approximation.
+
+    Returns {"mde": ..., "achievable": bool, "power_at_mde"|"power_at_max": ...}.
+    `achievable=False` if even delta -> 1-null_mean (every remaining pair
+    forced correct) can't reach power_target at this n.
+    """
+    rng = np.random.default_rng(seed)
+
+    def power_at(delta: float) -> float:
+        p_alt = min(1.0, max(0.0, null_mean + delta))
+        draws = rng.random((n_sims, n)) < p_alt
+        frac = draws.mean(axis=1)
+        z = (frac - null_mean) / null_std
+        return float(np.mean(np.abs(z) > z_thresh))
+
+    hi = 1.0 - null_mean
+    if power_at(hi) < power_target:
+        return {"mde": float("nan"), "achievable": False, "power_at_max": power_at(hi)}
+    lo = 0.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if power_at(mid) >= power_target:
+            hi = mid
+        else:
+            lo = mid
+    return {"mde": hi, "achievable": True, "power_at_mde": power_at(hi), "z_thresh": z_thresh,
+            "power_target": power_target, "n": n}
+
+
+def plant_mde(parent_r: np.ndarray, child_r: np.ndarray, null_mean: float, null_std: float,
+              observed_delta: float, z_thresh: float = Z_THRESH, power_target: float = 0.8,
+              n_replicates: int = 1000, seed: int = 0) -> dict:
+    """Minimum detectable effect MAGNITUDE, planted into the REAL (clustered)
+    radii -- NOT `simulate_mde`'s independent-Bernoulli-per-pair model,
+    which is wrong here: cifar100_hier's 100 pairs share only 20 distinct
+    coarse parent radii (5 children each), and grit_native's pairs share
+    box parents -- treating each pair as an independent Bernoulli draw
+    ignores that clustering and understates the true sampling variance
+    (overstates power, understates MDE).
+
+    For a candidate shift magnitude `s >= 0` (u_geo units): each of
+    `n_replicates` draws a FRESH random re-pairing of the REAL child
+    multiset onto the REAL parent multiset (the exact same mechanism
+    `delta_pair_stat`'s own null uses -- so each replicate's "who pairs
+    with whom" varies exactly the way the real permutation null says it
+    can, preserving the actual clustering), then adds a shift of size `s`
+    IN THE DIRECTION OF THE OBSERVED EFFECT (`sign(observed_delta)`) to the
+    resampled child values. `z` for the resulting rate is computed against
+    `null_mean`/`null_std` -- the ALREADY-MEASURED real permutation null.
+
+    `mde_delta_pair` is the mean rate-space effect (over the SAME
+    resampled-plus-shift replicates used for the power check, at the
+    converged `s`) minus `null_mean`, then `abs(...)`'d -- i.e. computed
+    the same way `power_at` itself measures the effect, NOT by re-applying
+    the shift to the real (already-effect-laden) pairing. That distinction
+    matters whenever the real data's own effect already saturates the
+    test (observed rate at a ceiling like 0 or 1): reusing the real
+    pairing there would report the MDE as equal to the full observed
+    effect, which only reflects "the real effect is already huge," not
+    "this is the smallest effect this test could have detected." Always
+    non-negative -- a magnitude, matching, and directly comparable to,
+    `abs(observed_delta)`.
+    """
+    parent_r = np.asarray(parent_r, dtype=np.float64)
+    child_r = np.asarray(child_r, dtype=np.float64)
+    n = len(parent_r)
+    rng = np.random.default_rng(seed)
+    sign = 1.0 if observed_delta >= 0 else -1.0
+
+    def rates_at(s: float) -> np.ndarray:
+        shift = sign * s
+        perms = np.argsort(rng.random((n_replicates, n)), axis=1)
+        child_resampled = child_r[perms] + shift          # (n_replicates, n)
+        return np.mean(child_resampled > parent_r[None, :], axis=1)
+
+    def power_of(raw_rate: np.ndarray) -> float:
+        z = (raw_rate - null_mean) / null_std if null_std > 0 else np.full(len(raw_rate), np.inf)
+        return float(np.mean(np.abs(z) > z_thresh))
+
+    span = max(float(np.std(child_r)) + float(np.std(parent_r)), 1e-6) * 6
+    hi = span
+    rates_hi = rates_at(hi)
+    if power_of(rates_hi) < power_target:
+        return {"mde_shift": float("nan"), "mde_delta_pair": float("nan"), "achievable": False,
+                "power_at_max": power_of(rates_hi)}
+    lo = 0.0
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        rates_mid = rates_at(mid)
+        if power_of(rates_mid) >= power_target:
+            hi, rates_hi = mid, rates_mid
+        else:
+            lo = mid
+    mde_delta_pair = abs(float(rates_hi.mean()) - null_mean)
+    return {"mde_shift": hi, "mde_delta_pair": mde_delta_pair, "achievable": True,
+            "power_at_mde": power_of(rates_hi), "z_thresh": z_thresh, "power_target": power_target,
+            "n_replicates": n_replicates, "n": n, "direction": sign}
 
 
 def length_matched_mask(parent_len: np.ndarray, child_len: np.ndarray, max_diff: int = 3) -> np.ndarray:
@@ -122,7 +246,8 @@ def _pair_names(npz) -> list[str]:
     return sorted(names)
 
 
-def number4_report(npz, R: int = 10000, seed: int = 0, length_controls: bool = False) -> dict:
+def number4_report(npz, R: int = 10000, seed: int = 0, length_controls: bool = False,
+                    mde_replicates: int = 0) -> dict:
     out = {}
     for pair_name in _pair_names(npz):
         parent_entity = str(npz[f"pair/{pair_name}/parent_entity"])
@@ -144,6 +269,14 @@ def number4_report(npz, R: int = 10000, seed: int = 0, length_controls: bool = F
             stat = delta_pair_stat(combined, local_parent_idx, local_child_idx, R=R, seed=seed)
         stat["parent_entity"] = parent_entity
         stat["child_entity"] = child_entity
+        if mde_replicates:
+            # Minimum detectable Delta_pair at this n, via plant-and-repermute.
+            # Power analysis, so it is off by default (paper: Appendix F.1, not
+            # the five-number report) -- pass --mde-replicates to switch it on.
+            stat["mde"] = plant_mde(
+                rho_sp_parent[parent_idx], rho_sp_child[child_idx],
+                stat["null_mean"], stat["null_std"], stat["delta"],
+                n_replicates=mde_replicates, seed=seed + 1)
         stat["verdict"] = verdict_line_number4(
             stat["z"], stat["delta"], null_std=stat["null_std"], raw_rate=stat["frac_correct"])
         if length_controls and parent_entity == child_entity:
@@ -170,9 +303,11 @@ def _length_controls(npz, entity, parent_idx, child_idx, R: int, seed: int) -> d
     return out
 
 
-def build_report(npz, R: int = 10000, seed: int = 0, length_controls: bool = False) -> dict:
+def build_report(npz, R: int = 10000, seed: int = 0, length_controls: bool = False,
+                 mde_replicates: int = 0) -> dict:
     return {"aperture_mode": str(npz["aperture_mode"]),
-            "number4": number4_report(npz, R=R, seed=seed, length_controls=length_controls)}
+            "number4": number4_report(npz, R=R, seed=seed, length_controls=length_controls,
+                                      mde_replicates=mde_replicates)}
 
 
 def format_report(report: dict) -> str:
@@ -185,6 +320,15 @@ def format_report(report: dict) -> str:
             f"Delta_pair={st['delta']:+.4f}  z={st['z']:6.2f}  (n={st['n']}, R={st['R']})"
         )
         lines.append(f"  {'':16s} -> {st['verdict']}")
+        if "mde" in st:
+            m = st["mde"]
+            if m.get("achievable"):
+                res = "RESOLVED" if abs(st["delta"]) >= m["mde_delta_pair"] else "BELOW MDE (underpowered)"
+                lines.append(f"  {'':16s}    MDE(80% power) = {m['mde_delta_pair']*100:.2f} pp   "
+                             f"|observed| = {abs(st['delta'])*100:.2f} pp   -> {res}")
+            else:
+                lines.append(f"  {'':16s}    MDE not achievable at this n "
+                             f"(max power {m.get('power_at_max', float('nan')):.2f})")
         for name, v in st.get("length_controls", {}).items():
             if v.get("skipped"):
                 lines.append(f"  {'':16s}    [{name}] skipped: {v['reason']}")

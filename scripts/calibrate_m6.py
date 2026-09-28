@@ -165,6 +165,14 @@ _AA("--override-curv", type=float, default=None,
 _AA("--disable-pair", action="append", default=None,
     help="Pair type(s) whose negative term is switched off (gamma=None). "
          "Repeatable. Defaults to ['cross_image']; pass 'none' to calibrate all four.")
+# --- negative-term variant (must match the arm being calibrated) ---
+_AA("--hard-k", type=int, default=None,
+    help="negatives.hard_k of the arm: mean over the k hardest negatives per "
+         "anchor at the TRAINING batch size. When set, the grad-norm match "
+         "mirrors training (each batch's anchors vs. the candidates pooled over "
+         "ALL held-out batches) with k scaled to the same hardest fraction.")
+_AA("--detach-aperture", action="store_true",
+    help="negatives.detach_aperture of the arm (omega detached in L_neg only).")
 _AA("--label", default=None, help="Tag for the output filenames, e.g. 'c6'.")
 _AA("--output-dir", default=None, help="Defaults to a 'calibration_m6' folder next to --checkpoint-path.")
 
@@ -172,8 +180,11 @@ MODE = "batch"
 
 
 def _percentiles(x: torch.Tensor, ps) -> dict:
-    q = torch.tensor([p / 100.0 for p in ps], dtype=torch.float64)
-    return dict(zip(ps, torch.quantile(x.double(), q).tolist()))
+    # q must live on x's device: torch.quantile refuses a cross-device pair, and
+    # every earlier calibration ran on CPU so this only shows up on GPU.
+    x = x.double()
+    q = torch.tensor([p / 100.0 for p in ps], dtype=torch.float64, device=x.device)
+    return dict(zip(ps, torch.quantile(x, q).tolist()))
 
 
 def _encode_batch(model, batch, tokenizer, device) -> dict:
@@ -229,7 +240,7 @@ def plot_hist(slack_by_pair, pooled, per_pair_gamma, targets, tkey, output_dir):
     hi = pooled.max().item()
     for name, s in {**slack_by_pair, "POOLED": pooled}.items():
         fig, ax = plt.subplots(figsize=(5.2, 3.6))
-        ax.hist(s.numpy(), bins=50, range=(lo, hi), color="#4C72B0")
+        ax.hist(s.cpu().numpy(), bins=50, range=(lo, hi), color="#4C72B0")
         ax.axvline(0.0, color="black", lw=0.8, ls="--")
         for t in targets:
             g = per_pair_gamma.get(name, {}).get(t)
@@ -249,7 +260,8 @@ def plot_hist(slack_by_pair, pooled, per_pair_gamma, targets, tkey, output_dir):
     logger.info(f"Wrote {len(slack_by_pair) + 1} slack histograms to {output_dir}")
 
 
-def grad_norm_ratio(model, batches, tokenizer, device, aperture_cfg, gamma_spec, lambda_pos):
+def grad_norm_ratio(model, batches, tokenizer, device, aperture_cfg, gamma_spec, lambda_pos,
+                    neg_extra=None, pool_batches=None):
     """||grad L_pos|| and ||grad L_neg|| w.r.t. the (detached) encoder
     outputs, at the checkpoint's CURRENT weights, averaged over
     `batches` (each measured independently, norms then averaged -- reduces
@@ -259,7 +271,13 @@ def grad_norm_ratio(model, batches, tokenizer, device, aperture_cfg, gamma_spec,
     `gamma_spec` is the per-pair mapping {pair: float | None} -- passed
     straight through as `negatives.gamma` so ||grad L_neg|| is measured with
     exactly the per-pair gammas m6 will train under (cross_image's None term
-    off, the other three live)."""
+    off, the other three live).
+
+    `neg_extra` is merged into `negatives` (e.g. hard_k / detach_aperture).
+    With `pool_batches`, each of `batches` is an anchor set scored against
+    the candidates of ALL `pool_batches` concatenated (it must start with
+    `batches`, in order) -- the training-time local-anchor / all-gathered-
+    candidate layout, with `_rank` = the batch index."""
     cfg = OmegaConf.merge(
         DEFAULT_ENTAILMENT_CFG,
         {"aperture": aperture_cfg,
@@ -268,24 +286,39 @@ def grad_norm_ratio(model, batches, tokenizer, device, aperture_cfg, gamma_spec,
     )
     OmegaConf.set_struct(cfg, False)
     cfg.negatives.gamma = dict(gamma_spec)  # scalar node -> per-pair mapping (None allowed)
+    for k, v in (neg_extra or {}).items():
+        cfg.negatives[k] = v
     OmegaConf.set_struct(cfg, True)
 
     def tn(gs):
         return math.sqrt(sum((g.double() ** 2).sum().item() for g in gs if g is not None))
 
-    per_batch = []
-    for batch in batches:
+    curv = model.curv.exp().detach()
+    pooled = None
+    if pool_batches is not None:
         with torch.no_grad():
-            raw = _encode_batch(model, batch, tokenizer, device)
-        feats = {k: v.detach().requires_grad_(True) for k, v in raw.items()}
-        curv = model.curv.exp().detach()
+            enc = [_encode_batch(model, b, tokenizer, device) for b in pool_batches]
+        pooled = {k: torch.cat([e[k] for e in enc]) for k in enc[0]}
+
+    per_batch = []
+    for b_idx, batch in enumerate(batches):
+        if pooled is None:
+            with torch.no_grad():
+                raw = _encode_batch(model, batch, tokenizer, device)
+            feats = {k: v.detach().requires_grad_(True) for k, v in raw.items()}
+            local, rank = feats, 0
+        else:
+            feats = {k: v.detach().clone().requires_grad_(True) for k, v in pooled.items()}
+            B = len(batch["text"])
+            local = {k: v[b_idx * B:(b_idx + 1) * B] for k, v in feats.items()}
+            rank = b_idx
         out = entailment_loss(
-            text_feats=feats["text"], image_feats=feats["image"],
-            box_text_feats=feats["text_box"], box_image_feats=feats["image_box"],
+            text_feats=local["text"], image_feats=local["image"],
+            box_text_feats=local["text_box"], box_image_feats=local["image_box"],
             _curv=curv, cfg=cfg, step=1, total_steps=1,  # step>=warm => theta_max_final
             all_image_feats=feats["image"], all_text_feats=feats["text"],
             all_box_image_feats=feats["image_box"], all_box_text_feats=feats["text_box"],
-            _rank=0,
+            _rank=rank,
         )
         leaves = [feats["image"], feats["text"], feats["image_box"], feats["text_box"]]
         g_pos = torch.autograd.grad(out["entailment_loss"], leaves, retain_graph=True, allow_unused=True)
@@ -306,6 +339,8 @@ def grad_norm_ratio(model, batches, tokenizer, device, aperture_cfg, gamma_spec,
     return {"norm_pos": norm_pos_med, "norm_neg": norm_neg_med, "ratio": ratio_med,
             "norm_pos_mean": norm_pos_mean, "norm_neg_mean": norm_neg_mean, "ratio_mean": ratio_mean,
             "n_grad_batches": len(per_batch),
+            "candidate_pool_B": None if pooled is None else pooled["text"].shape[0],
+            "neg_extra": dict(neg_extra or {}),
             "per_batch_norms": per_batch,
             "theta_max_used": theta_max_at(1, 1, cfg.aperture)}
 
@@ -447,7 +482,21 @@ def main(_A):
     logger.info(f"  {'cross_image':15s}   n/a  (term disabled)")
 
     # ---- gradient-norm ratio ON THE CHECKPOINT, with the per-pair gammas ----
-    gn = grad_norm_ratio(model, batches[:min(8, len(batches))], tokenizer, device, aperture_cfg, gamma_spec, lambda_pos)
+    neg_extra, pool_batches, hard_k_cal = {}, None, None
+    if _A.detach_aperture:
+        neg_extra["detach_aperture"] = True
+    if _A.hard_k is not None:
+        # Same hardest FRACTION of the candidate pool as in training:
+        # k/(B_train-1) == k_cal/(B_pool-1).
+        B_train = int(train_cfg.train.total_batch_size)
+        B_pool = _A.n_batches * _A.batch_size
+        hard_k_cal = max(1, round(_A.hard_k * (B_pool - 1) / (B_train - 1)))
+        neg_extra["hard_k"] = hard_k_cal
+        pool_batches = batches
+        logger.info(f"hard_k={_A.hard_k} at B_train={B_train} -> hard_k={hard_k_cal} over the "
+                    f"pooled B={B_pool} candidates for the grad-norm match")
+    gn = grad_norm_ratio(model, batches[:min(8, len(batches))], tokenizer, device, aperture_cfg, gamma_spec,
+                         lambda_pos, neg_extra=neg_extra, pool_batches=pool_batches)
     lambda_neg_raw = lambda_pos * gn["ratio"]                       # gradient-norm-matched
     lambda_neg = _A.false_neg_factor * lambda_neg_raw               # x 0.5 for B's false-negative risk
     logger.info(
@@ -514,6 +563,9 @@ def main(_A):
         "grad_norm": gn,
         "lambda_neg_gradnorm_matched": lambda_neg_raw,
         "lambda_neg": lambda_neg,
+        "hard_k": _A.hard_k,
+        "hard_k_calibrated_with": hard_k_cal,
+        "detach_aperture": bool(_A.detach_aperture),
         "active_frac_by_target": {str(t): active_frac[t] for t in targets},
         "per_pair": pair_report,
         "guardrail_floor": _A.guardrail_floor,
@@ -555,6 +607,7 @@ def main(_A):
 #   cross_image: None (term disabled -- structurally uncontainable)
 # lambda_neg: {_A.false_neg_factor} * lambda_pos({lambda_pos}) * MEDIAN ||grad L_pos||/||grad L_neg|| = {_A.false_neg_factor} * {lambda_pos} * {gn['ratio']:.3f} = {lambda_neg:.4f}
 #   median grad norms over {gn['n_grad_batches']} ckpt batches, per-pair gammas applied (cross_image off):
+#   negatives variant: hard_k={_A.hard_k} (k={hard_k_cal} over pooled B={gn['candidate_pool_B']}), detach_aperture={bool(_A.detach_aperture)}
 #   L_pos={gn['norm_pos']:.3f}  L_neg={gn['norm_neg']:.3f}   (mean ratio {gn['ratio_mean']:.3f} -> lambda_neg {_A.false_neg_factor * lambda_pos * gn['ratio_mean']:.3f}; L_pos grad heavy-tailed)
 # guardrail: cross_image DISABLED by design; live degenerate={degenerate or 'none'}; collapsed={collapsed or 'none'}
 NEG_BATCH_M6 = dict(

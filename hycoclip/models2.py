@@ -444,6 +444,7 @@ class MERU(CLIPBaseline):
         pixel_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
         loss_fn="meru_loss",
         entailment_cfg: DictConfig | None = None,
+        alpha_init: float | None = None,
     ):
         """
         Un-documented args are same as `CLIPBaseline`.
@@ -460,6 +461,8 @@ class MERU(CLIPBaseline):
                 alpha scaling and before `exp_map0`, so the contrastive loss
                 and the entailment loss see identically domain-shifted
                 embeddings.
+            alpha_init: Initial value of `visual_alpha`/`textual_alpha`.
+                Defaults to `embed_dim**-0.5`.
         """
         super().__init__(
             visual=visual,
@@ -516,8 +519,10 @@ class MERU(CLIPBaseline):
 
         # Learnable scalars to ensure that image/text features have an expected
         # unit norm before exponential map (at initialization).
-        self.visual_alpha = nn.Parameter(torch.tensor(embed_dim**-0.5).log())
-        self.textual_alpha = nn.Parameter(torch.tensor(embed_dim**-0.5).log())
+        if alpha_init is None:
+            alpha_init = embed_dim**-0.5
+        self.visual_alpha = nn.Parameter(torch.tensor(alpha_init).log())
+        self.textual_alpha = nn.Parameter(torch.tensor(alpha_init).log())
         self.loss_fn = self.get_loss_fn(loss_fn)
         
         print(f"INSIDE MERU INIT, USE BOXES AND HIERARCHIES IS SET TO: {use_boxes} and {use_hierarchies}")
@@ -916,6 +921,7 @@ class HyCoCLIP(MERU):
         repulsion_weight: float = 0.1,
         repulsion_r0: float = 0.5,
         entailment_cfg: DictConfig | None = None,
+        alpha_init: float | None = None,
     ):
         """
         Un-documented args are same as `MERU`.
@@ -944,7 +950,8 @@ class HyCoCLIP(MERU):
                         pixel_mean=pixel_mean,
                         pixel_std=pixel_std,
                         loss_fn=loss_fn,
-                        entailment_cfg=entailment_cfg)
+                        entailment_cfg=entailment_cfg,
+                        alpha_init=alpha_init)
     
         assert use_boxes, "HyCoCLIP requires box images and texts to function."
 
