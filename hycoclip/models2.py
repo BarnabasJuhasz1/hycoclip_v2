@@ -305,7 +305,8 @@ class CLIPBaseline(nn.Module):
     def forward_with_extra_samples(
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
-        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor
+        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor,
+        step: int = 0, total_steps: int = 1,  # unused; accepted so train.py can pass them to every hierarchy model
     ) -> dict[str, torch.Tensor]:
         """
         Args:
@@ -507,14 +508,22 @@ class MERU(CLIPBaseline):
             value_str = "<absent>" if value is _absent else str(value)
             logger.info(f"  {key:38s} = {value_str:12s} "
                         f"{'[read]' if used else '[INERT -- not read for this mode]'}")
-        if self.entailment_cfg.aperture.mode == "domain" and loss_fn != "hycoclip_loss":
+        _cfg_aware_losses = ("hycoclip_loss", "hycoclip_deep_cfg_loss")
+        if self.entailment_cfg.aperture.mode == "domain" and loss_fn not in _cfg_aware_losses:
             # enforce_domain() runs unconditionally in encode_image/encode_text
             # below; every other loss_fn computes its own aperture straight
             # from L.half_aperture (meru-only), which would silently desync
             # from the domain-shifted embeddings. Fail loudly instead.
             raise ValueError(
                 f"entailment_cfg.aperture.mode='domain' is only supported "
-                f"with loss_fn='hycoclip_loss' (got loss_fn={loss_fn!r})."
+                f"with loss_fn in {_cfg_aware_losses} (got loss_fn={loss_fn!r})."
+            )
+        if self.entailment_cfg.negatives.mode != "none" and loss_fn not in _cfg_aware_losses:
+            # Every other loss_fn ignores entailment_cfg, so the negative
+            # term would silently not be trained.
+            raise ValueError(
+                f"entailment_cfg.negatives.mode={self.entailment_cfg.negatives.mode!r} is only "
+                f"supported with loss_fn in {_cfg_aware_losses} (got loss_fn={loss_fn!r})."
             )
 
         # Learnable scalars to ensure that image/text features have an expected
@@ -793,7 +802,8 @@ class MERU(CLIPBaseline):
     def forward_with_extra_samples(
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
-        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor
+        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor,
+        step: int = 0, total_steps: int = 1,  # unused; accepted so train.py can pass them to every hierarchy model
     ) -> dict[str, torch.Tensor]:
         """
         Args:
@@ -956,6 +966,7 @@ class HyCoCLIP(MERU):
         assert use_boxes, "HyCoCLIP requires box images and texts to function."
 
         self.hier_sample_type = hier_sample_type
+        self.loss_fn_name = loss_fn
 
         print(f"Initialized HyCoCLIP with loss function: {loss_fn}")
         print(f"Use boxes: {use_boxes}, Use hierarchies: {use_hierarchies}")
@@ -966,6 +977,49 @@ class HyCoCLIP(MERU):
 
         self.loss_fn = self.get_loss_fn(loss_fn)
 
+
+    def _gather_box_feats_for_negatives(
+        self, image_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats
+    ):
+        """
+        All-gathered box features for `negatives.mode == "batch"`, else `(None, None)`.
+        """
+        # negatives.mode == "batch" draws its negative pool from the SAME
+        # all-gathered feature set the contrastive loss above uses (local
+        # anchor x all-gathered candidates) -- otherwise it would silently
+        # fall back to this rank's local shard, making the arm depend on
+        # GPU count and desyncing it from the calibration in
+        # configs/arms/_frozen.py (calibrated at world_size=1, where local
+        # == global). L_CLIP itself never gathers box features (its own box
+        # terms compare box_image/box_text, still local, against
+        # all_text_feats/all_image_feats) -- these two extra gathers exist
+        # specifically so the box_text_image negatives pair also gets a
+        # total_batch_size-sized pool, not because L_CLIP needs them.
+        all_box_image_feats = all_box_text_feats = None
+        if self.entailment_cfg.negatives.mode == "batch":
+            all_box_image_feats = torch.cat(dist.gather_across_processes(box_image_feats), dim=0)
+            all_box_text_feats = torch.cat(dist.gather_across_processes(box_text_feats), dim=0)
+
+            if not self._logged_batch_effective_B:
+                world_size = dist.get_world_size()
+                effective_B = {
+                    "text_image / cross_image (all_image_feats)": all_image_feats.shape[0],
+                    "cross_text (all_text_feats)": all_text_feats.shape[0],
+                    "box_text_image (all_box_image_feats)": all_box_image_feats.shape[0],
+                }
+                logger.info(f"[negatives.mode=batch] effective negative-pool size B "
+                            f"(world_size={world_size}, local batch={image_feats.shape[0]}):")
+                for name, b in effective_B.items():
+                    logger.info(f"  {name}: B={b}")
+                    assert b == world_size * image_feats.shape[0], (
+                        f"effective B ({b}) for {name!r} does not equal "
+                        f"world_size * local_batch_size "
+                        f"({world_size} * {image_feats.shape[0]} = {world_size * image_feats.shape[0]}); "
+                        f"the DDP gather is not producing the expected global batch."
+                    )
+                self._logged_batch_effective_B = True
+
+        return all_box_image_feats, all_box_text_feats
 
     def forward(
         self, images: torch.Tensor, box_images: torch.Tensor,
@@ -1014,40 +1068,9 @@ class HyCoCLIP(MERU):
         all_image_feats = torch.cat(all_image_feats, dim=0)
         all_text_feats = torch.cat(all_text_feats, dim=0)
 
-        # negatives.mode == "batch" draws its negative pool from the SAME
-        # all-gathered feature set the contrastive loss above uses (local
-        # anchor x all-gathered candidates) -- otherwise it would silently
-        # fall back to this rank's local shard, making the arm depend on
-        # GPU count and desyncing it from the calibration in
-        # configs/arms/_frozen.py (calibrated at world_size=1, where local
-        # == global). L_CLIP itself never gathers box features (its own box
-        # terms compare box_image/box_text, still local, against
-        # all_text_feats/all_image_feats) -- these two extra gathers exist
-        # specifically so the box_text_image negatives pair also gets a
-        # total_batch_size-sized pool, not because L_CLIP needs them.
-        all_box_image_feats = all_box_text_feats = None
-        if self.entailment_cfg.negatives.mode == "batch":
-            all_box_image_feats = torch.cat(dist.gather_across_processes(box_image_feats), dim=0)
-            all_box_text_feats = torch.cat(dist.gather_across_processes(box_text_feats), dim=0)
-
-            if not self._logged_batch_effective_B:
-                world_size = dist.get_world_size()
-                effective_B = {
-                    "text_image / cross_image (all_image_feats)": all_image_feats.shape[0],
-                    "cross_text (all_text_feats)": all_text_feats.shape[0],
-                    "box_text_image (all_box_image_feats)": all_box_image_feats.shape[0],
-                }
-                logger.info(f"[negatives.mode=batch] effective negative-pool size B "
-                            f"(world_size={world_size}, local batch={image_feats.shape[0]}):")
-                for name, b in effective_B.items():
-                    logger.info(f"  {name}: B={b}")
-                    assert b == world_size * image_feats.shape[0], (
-                        f"effective B ({b}) for {name!r} does not equal "
-                        f"world_size * local_batch_size "
-                        f"({world_size} * {image_feats.shape[0]} = {world_size * image_feats.shape[0]}); "
-                        f"the DDP gather is not producing the expected global batch."
-                    )
-                self._logged_batch_effective_B = True
+        all_box_image_feats, all_box_text_feats = self._gather_box_feats_for_negatives(
+            image_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats
+        )
 
         # Compute all necessary loss components. All the loss functions in losses.py
         # are decorated with autocast to force a higher precision.
@@ -1063,13 +1086,16 @@ class HyCoCLIP(MERU):
     def forward_with_extra_samples(
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
-        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor
+        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor,
+        step: int = 0, total_steps: int = 1,
     ) -> dict[str, torch.Tensor]:
         """
         Args:
             images: Image batch in BCHW format, with pixel values in `[0, 1]`.
             tokens: List of tensors, each containing text tokens. Tensors may have
                 variable length (they will be padded internally).
+            step, total_steps: See `forward`. Only read by
+                `loss_fn="hycoclip_deep_cfg_loss"`.
         """
         with torch.no_grad():
             # Clamp scaling factors such that they do not up-scale the feature norms.
@@ -1109,12 +1135,22 @@ class HyCoCLIP(MERU):
         all_image_feats = torch.cat(all_image_feats, dim=0)
         all_text_feats = torch.cat(all_text_feats, dim=0)
 
+        # The legacy deep losses are meru-only and take none of these.
+        cfg_kwargs = {}
+        if self.loss_fn_name == "hycoclip_deep_cfg_loss":
+            all_box_image_feats, all_box_text_feats = self._gather_box_feats_for_negatives(
+                image_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats
+            )
+            cfg_kwargs = dict(step=step, total_steps=total_steps,
+                              all_box_image_feats=all_box_image_feats,
+                              all_box_text_feats=all_box_text_feats)
+
         # Compute all necessary loss components. All the loss functions in losses.py
         # are decorated with autocast to force a higher precision.
         loss = self.loss_fn(
             image_feats, text_feats, box_image_feats, box_text_feats, hierarchy_feats_list, self.hier_sample_type,
             all_image_feats, all_text_feats, _curv, self._rank, _scale,
-            entail_weight=self.entail_weight,
+            entail_weight=self.entail_weight, **cfg_kwargs,
         )
         
         return loss
@@ -1296,6 +1332,8 @@ class HyCoCLIP(MERU):
             return losses.chordclip_loss
         elif loss_fn_name == "hycoclip_deep_loss":
             return losses.hycoclip_deep_loss
+        elif loss_fn_name == "hycoclip_deep_cfg_loss":
+            return partial(losses.hycoclip_deep_cfg_loss, entailment_cfg=self.entailment_cfg)
         elif loss_fn_name == "hycoclip_deep_loss_repulsion_poly":
             return partial(losses.hycoclip_deep_loss_repulsion_poly,
                            repulsion_weight=self.repulsion_weight,
@@ -1375,7 +1413,8 @@ class HyCoCLIP_Re_Weight(MERU):
     def forward(
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
-        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor
+        hierarchy_tokens: list[list[torch.Tensor]], pairwise_scores: torch.Tensor,
+        step: int = 0, total_steps: int = 1,  # unused; accepted so train.py can pass them to every hierarchy model
     ) -> dict[str, torch.Tensor]:
         """
         Args:

@@ -290,7 +290,9 @@ def main(_A: argparse.Namespace):
                                     tokens,
                                     box_tokens,
                                     text_hierarchy_tokens,
-                                    batch["scores"].to(device))
+                                    batch["scores"].to(device),
+                                    step=iteration,
+                                    total_steps=_C.train.num_iterations)
             else:
 
                 if use_boxes:

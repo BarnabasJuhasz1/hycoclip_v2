@@ -1096,6 +1096,125 @@ def hycoclip_deep_loss_repulsion_poly(image_feats, text_feats, box_image_feats, 
 
 
 @torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)
+def hycoclip_deep_cfg_loss(image_feats, text_feats, box_image_feats, box_text_feats, hierarchy_feats_list, hier_sample_type, all_image_feats, all_text_feats, _curv, _rank, _scale, entail_weight=1.0, entailment_cfg=None, step=0, total_steps=1, all_box_image_feats=None, all_box_text_feats=None):
+    """
+    `hycoclip_deep_loss` with its entailment cones taken from `entailment_cfg`
+    instead of hard-coded MERU half-apertures, so a deep (HyperHi5) run can use
+    the same aperture/negatives blocks as the fixed/c* arms.
+
+    Same structure and weights as `hycoclip_deep_loss`: contrastive over the 4
+    base pairs + the hierarchy term(s), positive entailment over the 4 base
+    pairs + hier->box_image (inter-modal) and hier->text (intra-modal), scaled
+    by 0.2/0.3333 (SINGLE_RANDOM) or 0.125/0.1667 (ALL). With the default
+    (meru) cfg it reproduces `hycoclip_deep_loss`'s positive terms exactly.
+
+    The four base pairs go through `entailment_loss`, so in domain mode they
+    use the annealed theta_max cap and, when `negatives.mode != "none"`, carry
+    the calibrated negative term (`+ lambda_neg * L_neg`). The hierarchy pairs
+    get the positive term only: no gamma is calibrated for them.
+    """
+    if entailment_cfg is None:
+        entailment_cfg = DEFAULT_ENTAILMENT_CFG
+
+    if hier_sample_type == "ALL":
+        contrastive_loss_weight = 0.125
+        entailment_loss_weight = 0.1667
+        hier_indices = range(len(hierarchy_feats_list))
+    elif hier_sample_type == "SINGLE_RANDOM":
+        contrastive_loss_weight = 0.2
+        entailment_loss_weight = 0.3333
+        hier_indices = [torch.randint(0, len(hierarchy_feats_list), (1, 1)).item()]
+    else:
+        raise ValueError(f"Unknown hier_sample_type: {hier_sample_type}. Supported types are 'ALL' and 'SINGLE_RANDOM'.")
+
+    image_logits = -L.pairwise_dist(image_feats, all_text_feats, _curv)
+    text_logits = -L.pairwise_dist(text_feats, all_image_feats, _curv)
+    box_image_logits = -L.pairwise_dist(box_image_feats, all_text_feats, _curv)
+    box_text_logits = -L.pairwise_dist(box_text_feats, all_image_feats, _curv)
+    targets = get_targets(image_logits.size(0), image_logits.device, _rank)
+
+    hierarchical_contrastive_loss = sum(
+        nn.functional.cross_entropy(_scale * -L.pairwise_dist(hierarchy_feats_list[i], all_image_feats, _curv), targets)
+        for i in hier_indices
+    )
+    contrastive_loss = contrastive_loss_weight * (
+        nn.functional.cross_entropy(_scale * image_logits, targets)
+        + nn.functional.cross_entropy(_scale * text_logits, targets)
+        + nn.functional.cross_entropy(_scale * box_image_logits, targets)
+        + nn.functional.cross_entropy(_scale * box_text_logits, targets)
+        + hierarchical_contrastive_loss
+    )
+
+    entailment = entailment_loss(
+        text_feats, image_feats, box_text_feats, box_image_feats, _curv,
+        entailment_cfg, step=step, total_steps=total_steps,
+        all_image_feats=all_image_feats, all_text_feats=all_text_feats,
+        all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
+        _rank=_rank,
+    )
+
+    # Hierarchy pairs, fp32 like entailment_loss (see the note there).
+    if entailment_cfg.aperture.mode == "domain":
+        theta_max = theta_max_at(step, total_steps, entailment_cfg.aperture)
+        global_theta, local_theta = theta_max, theta_max
+    else:
+        global_theta, local_theta = MERU_GLOBAL_THRESH, MERU_LOCAL_THRESH
+    _curv32 = _curv.float() if torch.is_tensor(_curv) else _curv
+    _box_image32, _text32 = box_image_feats.float(), text_feats.float()
+    hier_box_image_entailment_loss = 0.0
+    hier_cross_text_entailment_loss = 0.0
+    for i in hier_indices:
+        h = hierarchy_feats_list[i].float()
+        hier_box_image_entailment_loss = hier_box_image_entailment_loss + torch.clamp(
+            L.oxy_angle(h, _box_image32, _curv32) - aperture(h, _curv32, entailment_cfg.aperture, global_theta), min=0
+        ).mean()
+        hier_cross_text_entailment_loss = hier_cross_text_entailment_loss + torch.clamp(
+            L.oxy_angle(h, _text32, _curv32) - aperture(h, _curv32, entailment_cfg.aperture, local_theta), min=0
+        ).mean()
+
+    pos_entailment_loss = entailment_loss_weight * (
+        entailment["text_image_entailment_loss"]
+        + entailment["box_text_image_entailment_loss"]
+        + entailment["cross_image_entailment_loss"]
+        + entailment["cross_text_entailment_loss"]
+        + hier_box_image_entailment_loss
+        + hier_cross_text_entailment_loss
+    )
+
+    loss = contrastive_loss + entail_weight * pos_entailment_loss
+
+    logging = {
+        "contrastive_loss": contrastive_loss,
+        "text_image_entailment_loss": entailment["text_image_entailment_loss"],
+        "box_text_image_entailment_loss": entailment["box_text_image_entailment_loss"],
+        "cross_image_entailment_loss": entailment["cross_image_entailment_loss"],
+        "cross_text_entailment_loss": entailment["cross_text_entailment_loss"],
+        "hier_box_image_entailment_loss": hier_box_image_entailment_loss,
+        "hier_cross_text_entailment_loss": hier_cross_text_entailment_loss,
+        "entailment_loss": pos_entailment_loss,
+        "logit_scale": _scale,
+        "curv": _curv,
+    }
+    if "K_eff" in entailment:
+        logging["K_eff"] = entailment["K_eff"]
+
+    # Same as hycoclip_loss: `loss` is only touched when negatives are on.
+    # Non-scalar entries (negatives_active_pairs, batch_effective_B) are not
+    # copied -- train.py formats every logging value as a float.
+    if "negatives_loss" in entailment:
+        loss = loss + entailment["lambda_neg"] * entailment["negatives_loss"]
+        for _k in ("text_image_neg_loss", "box_text_image_neg_loss", "cross_image_neg_loss",
+                   "cross_text_neg_loss", "negatives_loss", "lambda_neg",
+                   "text_image_neg_frac_masked", "box_text_image_neg_frac_masked",
+                   "cross_image_neg_frac_masked", "cross_text_neg_frac_masked",
+                   "batch_subsample_m"):
+            if _k in entailment:
+                logging[_k] = entailment[_k]
+
+    return {"loss": loss, "logging": logging}
+
+
+@torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)
 def hyco_reweight_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats, hierarchy_feats, pairwise_scores, _curv, _rank, _scale, entail_weight=1.0, contrast_weight=1.0):
     """
     Computes the HyCoCLIP ReWeight loss.
