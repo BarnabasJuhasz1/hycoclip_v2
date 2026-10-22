@@ -214,6 +214,68 @@ MANUAL_SYNSETS: dict[str, str] = {
 }
 
 
+# --------------------------------------------------------------------------
+# (b) The paper's mappings (arXiv 2607.05268, Tables 27/28)
+# --------------------------------------------------------------------------
+# "paper": Table 27 pins exactly these 13 fine classes; "the remaining 87/100
+# CIFAR classes retain their naive candidate sets". "paper_naive" (Table 28):
+# every class uses its naive candidate set. A naive candidate set is the top
+# three WordNet noun synsets of the LAST underscore-split token, and the
+# distance between two classes is the MINIMUM shortest path over all
+# candidate pairs. The paper evaluates leaf pairs only, so it never defines
+# coarse labels -- both paper mappings fall back to MANUAL_SYNSETS for those.
+PAPER_TABLE27_SYNSETS: dict[str, str] = {
+    "seal": "seal.n.09",
+    "ray": "ray.n.07",
+    "turtle": "turtle.n.02",
+    "skunk": "skunk.n.04",
+    "whale": "whale.n.02",
+    "dolphin": "dolphin.n.02",
+    "sweet_pepper": "bell_pepper.n.02",
+    "plate": "plate.n.04",
+    "maple_tree": "maple.n.02",
+    "oak_tree": "oak.n.02",
+    "palm_tree": "palm.n.03",
+    "pine_tree": "pine.n.01",
+    "willow_tree": "willow.n.01",
+}
+NAIVE_TOP_K = 3
+MAPPINGS = ("paper", "paper_naive", "manual", "naive")
+
+
+def naive_candidates(label: str, k: int = NAIVE_TOP_K) -> list:
+    from nltk.corpus import wordnet as wn
+    return wn.synsets(label.split("_")[-1], pos=wn.NOUN)[:k]
+
+
+def build_candidates(mapping: str = "paper") -> dict:
+    """{label: [Synset, ...]} for all 120 cifar100_hier labels. Single-element
+    lists for "manual"/"naive"; up to NAIVE_TOP_K candidates for the
+    paper mappings' unpinned fine classes."""
+    ensure_wordnet()
+    from nltk.corpus import wordnet as wn
+    import sys
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from hycoclip.probe_sets import CIFAR100_HIERARCHY
+
+    if mapping in ("manual", "naive"):
+        return {label: [s] for label, s in build_mapping(mapping).items()}
+    if mapping not in ("paper", "paper_naive"):
+        raise ValueError(f"Unknown mapping: {mapping!r} (choose from {MAPPINGS})")
+    out = {coarse: [wn.synset(MANUAL_SYNSETS[coarse])] for coarse in CIFAR100_HIERARCHY}
+    for fines in CIFAR100_HIERARCHY.values():
+        for label in fines:
+            if mapping == "paper" and label in PAPER_TABLE27_SYNSETS:
+                out[label] = [wn.synset(PAPER_TABLE27_SYNSETS[label])]
+            else:
+                cands = naive_candidates(label)
+                if not cands:
+                    raise ValueError(f"No WordNet noun synset for {label!r} ({mapping} mapping)")
+                out[label] = cands
+    return out
+
+
 def naive_synset(label: str):
     """No disambiguation: WordNet's own default sense of the LAST
     underscore-split token. E.g. "maple_tree" -> synsets("tree")[0],
@@ -231,22 +293,25 @@ def raw_label(sample_key: str) -> str:
     return sample_key.split(":", 1)[1]
 
 
-def tree_distance_matrix(sample_keys, mapping: str = "manual"):
+def tree_distance_matrix(sample_keys, mapping: str = "paper"):
     """(len(sample_keys), len(sample_keys)) WordNet shortest_path_distance
     matrix, in the exact order of `sample_keys` (cifar100_hier's
-    npz["sample_key"], e.g. "coarse:aquatic_mammals"/"fine:beaver")."""
+    npz["sample_key"], e.g. "coarse:aquatic_mammals"/"fine:beaver"). With
+    several candidate synsets per label, the minimum over candidate pairs
+    (the paper's naive-candidate convention, see build_candidates)."""
     import numpy as np
-    syn = build_mapping(mapping)
-    synsets = [syn[raw_label(k)] for k in sample_keys]
-    n = len(synsets)
+    cands = build_candidates(mapping)
+    per_node = [cands[raw_label(k)] for k in sample_keys]
+    n = len(per_node)
     D = np.zeros((n, n), dtype=np.float64)
     for a in range(n):
         for b in range(a + 1, n):
-            d = synsets[a].shortest_path_distance(synsets[b])
-            if d is None:
+            ds = [s.shortest_path_distance(t) for s in per_node[a] for t in per_node[b]]
+            ds = [d for d in ds if d is not None]
+            if not ds:
                 raise ValueError(f"No WordNet path between {sample_keys[a]!r} and {sample_keys[b]!r} "
-                                  f"({synsets[a]} / {synsets[b]}) -- mapping={mapping!r}")
-            D[a, b] = D[b, a] = float(d)
+                                  f"({per_node[a]} / {per_node[b]}) -- mapping={mapping!r}")
+            D[a, b] = D[b, a] = float(min(ds))
     return D
 
 

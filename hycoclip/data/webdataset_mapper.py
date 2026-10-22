@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import random
+import re
 import tarfile as tarfile_module
 import numpy as np
 from typing import Callable
@@ -103,11 +104,14 @@ def check_child_keys_raw(sample):
 
 
 class JsonAnnotationLoader:
-    def __init__(self, folder, annotation_key, max_cache_size=10):
+    def __init__(self, folder, annotation_key, max_cache_size=10, warn_missing=True):
         self.cache = OrderedDict()
         self.folder = Path(folder)
         self.max_cache_size = max_cache_size
         self.annotation_key = annotation_key
+        # False silences the per-shard "no annotation JSON" warning (it would
+        # otherwise be emitted from inside DataLoader workers).
+        self.warn_missing = warn_missing
 
     def __call__(self, sample):
         shard_path = sample["__url__"]
@@ -123,7 +127,8 @@ class JsonAnnotationLoader:
                 # A few TAR shards have no annotation JSON at all. They are still
                 # usable training data, so cache an empty mapping and let the
                 # caller fall back rather than killing the worker.
-                logger.warning(f"No annotation JSON at {json_path}; shard will be served unannotated.")
+                if self.warn_missing:
+                    logger.warning(f"No annotation JSON at {json_path}; shard will be served unannotated.")
                 annotations = {}
 
             # Evict least recently used if cache is full
@@ -468,7 +473,8 @@ class GroundedDatasetTarMapper:
             self._rng = random.Random(self.seed + 1_000_003 * self._rank + worker_id)
         return self._rng
 
-    def __call__(self, dataset_dict: dict):
+    def _sample(self, dataset_dict: dict) -> tuple[dict, int]:
+        """The served sample plus the index of the box it drew."""
         num_boxes = int(dataset_dict["numparents.txt"])
         random_box = self._get_rng().randrange(num_boxes)
         return {
@@ -477,9 +483,140 @@ class GroundedDatasetTarMapper:
             "text": dataset_dict["child.txt"],
             "box_image": self.image_transform(dataset_dict[f"parent{random_box:03d}.jpg"]),
             "box_text": dataset_dict[f"parent{random_box:03d}.txt"],
-        }
-        
-        
+        }, random_box
+
+    def __call__(self, dataset_dict: dict):
+        return self._sample(dataset_dict)[0]
+
+
+HIER_NUM_LEVELS = 4
+_HIER_PUNCT_RE = re.compile(r"[^\w\s]")
+_HIER_ARTICLE_RE = re.compile(r"^(?:a|an|the) ")
+
+
+def hier_norm(text: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace, drop a leading article."""
+    text = _HIER_PUNCT_RE.sub("", text.lower())
+    text = " ".join(text.split())
+    return _HIER_ARTICLE_RE.sub("", text)
+
+
+def hier_chain_fields(parent_annotation: dict | None, box_text: str, use_proposed: bool):
+    """
+    The hierarchy-chain fields for one box, or `None` if the box has no usable
+    HyperHi5 chain. Shared by `HierChainGroundedMapper` and the offline probe
+    (`scripts/deep_hierarchy_probe.py hierchain`) so both select chains, scores
+    and valid pairs identically.
+
+    Returns `(texts, scores, pair_valid, used_proposed)`:
+      * texts: H1..H4 (the stored chain without its index 0, the box caption)
+      * scores: `pairwise_scores[str(l)]["final_score"]` of the same chain;
+        pair l is (H_l -> H_{l+1}) with H_0 = `box_text`
+      * pair_valid: False where child and parent normalise to the same string
+        (`hier_norm`), e.g. "A nurse" / "nurse"
+    """
+    if not parent_annotation:
+        return None
+    used_proposed = bool(use_proposed and parent_annotation.get("proposed"))
+    chain = parent_annotation["proposed"] if used_proposed else parent_annotation.get("original")
+    if not chain:
+        return None
+    hierarchy = chain.get("hierarchy", [])
+    pairwise = chain.get("pairwise_scores", {})
+    if len(hierarchy) != HIER_NUM_LEVELS + 1 or any(str(l) not in pairwise for l in range(HIER_NUM_LEVELS)):
+        return None
+    texts = list(hierarchy[1:])
+    scores = [float(pairwise[str(l)]["final_score"]) for l in range(HIER_NUM_LEVELS)]
+    names = [hier_norm(t) for t in [box_text, *texts]]
+    pair_valid = [names[l] != names[l + 1] for l in range(HIER_NUM_LEVELS)]
+    return texts, scores, pair_valid, used_proposed
+
+
+class HierChainGroundedMapper(GroundedDatasetTarMapper):
+    """
+    `GroundedDatasetTarMapper` plus the HyperHi5 hierarchy chain of the drawn box,
+    for `models2.HyCoCLIPHierChain`.
+
+    The box is drawn by the parent mapper (same seeded per-worker RNG), so for a
+    given seed this serves exactly the boxes `GroundedDatasetTarMapper` serves;
+    the chain is then looked up for that box. Extra keys, all raw:
+
+      hier_mask       0-dim bool tensor: the box has a usable chain
+      hier_texts      4 strings H1..H4 ("" when unannotated)
+      hier_scores     (4,) float32 pair scores (zeros when unannotated)
+      hier_pair_mask  (4,) bool valid pairs (all False when unannotated)
+    """
+
+    def __init__(
+        self,
+        image_transform: list[Callable] = [
+            T.Resize(224),
+            T.CenterCrop(224),
+            T.ToTensor(),
+        ],
+        use_proposed_hierachies: bool = False,
+        seed: int = 0,
+        use_proposed: bool = True,
+        hier_folder: str = "datasets/train/HyperHi5/v1/json_pairwise",
+    ):
+        """
+        Args:
+            use_proposed: Serve the re-ordered `proposed` chain (with its own
+                pairwise scores) for the boxes that have one, else `original`.
+            hier_folder: Directory of per-shard HyperHi5 JSONs, named to match
+                the TAR shards (`00000.json` for `00000.tar`).
+            Other args are the same as `GroundedDatasetTarMapper`.
+        """
+        super().__init__(image_transform=image_transform,
+                         use_proposed_hierachies=use_proposed_hierachies, seed=seed)
+        self.use_proposed = use_proposed
+        self.annotation_loader = JsonAnnotationLoader(
+            folder=hier_folder, annotation_key="text_hierarchy", max_cache_size=8, warn_missing=False,
+        )
+
+    def __call__(self, dataset_dict: dict):
+        sample, random_box = self._sample(dataset_dict)
+        annotations = self.annotation_loader(dataset_dict)["text_hierarchy"]
+        fields = hier_chain_fields(
+            annotations.get(f"parent{random_box:03d}") if annotations else None,
+            sample["box_text"], self.use_proposed,
+        )
+        if fields is None:
+            texts, scores, pair_valid = [""] * HIER_NUM_LEVELS, [0.0] * HIER_NUM_LEVELS, [False] * HIER_NUM_LEVELS
+        else:
+            texts, scores, pair_valid, _ = fields
+        sample["hier_mask"] = torch.tensor(fields is not None)
+        sample["hier_texts"] = texts
+        sample["hier_scores"] = torch.tensor(scores, dtype=torch.float32)
+        sample["hier_pair_mask"] = torch.tensor(pair_valid, dtype=torch.bool)
+        return sample
+
+
+def hier_chain_model_inputs(batch: dict, tokenizer) -> dict:
+    """
+    Model kwargs for `HyCoCLIPHierChain` from a collated `HierChainGroundedMapper`
+    batch (all on CPU). Only annotated rows are kept: unannotated rows' hierarchy
+    fields never reach the model. Each unique string is tokenized (and later
+    encoded) once; `hier_index[r, k]` points row r / level k into it.
+    """
+    hier_rows = torch.nonzero(batch["hier_mask"], as_tuple=False).flatten()
+    rows = hier_rows.tolist()
+    uniq = sorted({batch["hier_texts"][r][k] for r in rows for k in range(HIER_NUM_LEVELS)})
+    position = {s: i for i, s in enumerate(uniq)}
+    hier_index = torch.tensor(
+        [[position[batch["hier_texts"][r][k]] for k in range(HIER_NUM_LEVELS)] for r in rows],
+        dtype=torch.long,
+    ).reshape(len(rows), HIER_NUM_LEVELS)
+    return {
+        "hier_tokens": tokenizer(uniq),
+        "hier_index": hier_index,
+        "hier_rows": hier_rows,
+        "hier_scores": batch["hier_scores"][hier_rows],
+        "hier_pair_mask": batch["hier_pair_mask"][hier_rows],
+    }
+
+
+
 class ExtendedGroundedDatasetTarMapper:
     """
     Mapper to pre-process image-text instances from Grounded dataset TAR files,

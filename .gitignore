@@ -77,3 +77,9 @@ output_validation/*
 proba.txt
 docs/*
 eval_zero*imagenet*
+
+
+visualizations/new/*
+_stdout/*
+probe_sets_frozen/*
+*.pt

@@ -54,8 +54,8 @@ from hycoclip.losses import MERU_HALF_APERTURE_EPS
 
 # Universal markers (not arm-specific -- see geometry_report/analytic.py for
 # the config-derived ceiling/floor values these are checked against).
-SATURATION_CEILING_FRAC = 0.05         # aper >= (1 - this) * ceiling counts as "saturated"
-SATURATION_APER_MARGIN = 0.01          # legacy pi/2 margin, meru cross-check only
+SATURATION_APER_MARGIN = 0.01          # Table 14: "saturation is defined by omega >= pi/2 - 0.01" (rad)
+SATURATION_CEILING_FRAC = 0.05         # legacy (pre-paper-alignment) definition: aper >= 0.95 * ceiling
 MERU_AGREEMENT_TOLERANCE = 0.01        # max allowed disagreement rate between
                                         # (u_sp <= 2K) and (saturated), as fractions
 
@@ -121,9 +121,12 @@ def half_aperture_report(npz, entity: str) -> dict:
     # theta_max, attained at the rho_min floor -- a domain cone pinned at
     # theta_max is exactly as saturated as a meru cone pinned at pi/2, and
     # measuring it against pi/2 would report 0% forever.
+    # Margin is the paper's absolute 0.01 rad (Table 14), applied to whichever
+    # ceiling this mode has -- exactly omega >= pi/2 - 0.01 in meru mode.
     aper_ceiling = _aperture_ceiling(npz, entity)
-    saturation_threshold = (1.0 - SATURATION_CEILING_FRAC) * aper_ceiling
+    saturation_threshold = aper_ceiling - SATURATION_APER_MARGIN
     sat_frac = float(np.mean(aper >= saturation_threshold))
+    sat_frac_legacy = float(np.mean(aper >= (1.0 - SATURATION_CEILING_FRAC) * aper_ceiling))
 
     u_sp = sqrt_c * np.asarray(npz[f"{entity}/rho_sp"], dtype=np.float64)
     if mode == "meru":
@@ -146,6 +149,7 @@ def half_aperture_report(npz, entity: str) -> dict:
         "deg_percentiles": deg_p,
         "aper_spread_deg": aper_spread_deg,
         "saturation_fraction": sat_frac,
+        "saturation_fraction_legacy_095": sat_frac_legacy,
         "aperture_ceiling_rad": aper_ceiling,
         "aperture_ceiling_deg": math.degrees(aper_ceiling),
         "saturation_threshold_rad": saturation_threshold,
@@ -320,10 +324,10 @@ def verdict_line(entity: str, half_ap_report: dict) -> str:
     state = "SATURATED" if sat_pct >= 50 else ("partly saturated" if sat_pct >= 5 else "not saturated")
     if mode == "meru":
         edge = 2.0 * half_ap_report["K"]
-        return (f"{entity}: meru, {state} -- sat={sat_pct:.0f}% of aper >= 0.95*ceiling "
+        return (f"{entity}: meru, {state} -- sat={sat_pct:.0f}% of aper >= ceiling-0.01 "
                 f"({ceiling_deg:.1f} deg); u_sp={median_u_sp:.3f} vs 2K edge {edge:.3f}")
     floor = half_ap_report["floor_rho_sp"]
-    return (f"{entity}: domain, {state} -- sat={sat_pct:.0f}% of aper >= 0.95*ceiling "
+    return (f"{entity}: domain, {state} -- sat={sat_pct:.0f}% of aper >= ceiling-0.01 "
             f"({ceiling_deg:.1f} deg); u_sp={median_u_sp:.3f} vs rho_min floor {floor:.3f}")
 
 
@@ -374,8 +378,9 @@ def format_report(report: dict) -> str:
             f"   [meru: pi/2; domain: theta_max]"
         )
         lines.append(
-            f"  SATURATION fraction (aper >= {1.0 - SATURATION_CEILING_FRAC:.2f}*ceiling) = "
-            f"{r['saturation_fraction']:.4%}"
+            f"  SATURATION fraction (aper >= ceiling - {SATURATION_APER_MARGIN} rad, paper Table 14) = "
+            f"{r['saturation_fraction']:.4%}   [legacy aper >= {1.0 - SATURATION_CEILING_FRAC:.2f}*ceiling: "
+            f"{r['saturation_fraction_legacy_095']:.4%}]"
         )
         lines.append(f"  clamp-active fraction = {r['clamp_active_fraction']:.4%}")
         if r["mode"] == "meru":

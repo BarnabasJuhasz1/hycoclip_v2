@@ -30,7 +30,7 @@ from torch.utils.tensorboard import SummaryWriter
 import hycoclip.utils.distributed as dist
 from hycoclip import diagnostics
 from hycoclip.config import LazyConfig, LazyFactory
-from hycoclip.data.webdataset_mapper import GroundedDatasetTarMapper, ImageTextWebDataset
+from hycoclip.data.webdataset_mapper import GroundedDatasetTarMapper, ImageTextWebDataset, hier_chain_model_inputs
 from hycoclip.tokenizer import Tokenizer
 from hycoclip.utils.checkpointing import CheckpointManager
 from hycoclip.utils.timer import Timer
@@ -295,7 +295,21 @@ def main(_A: argparse.Namespace):
                                     total_steps=_C.train.num_iterations)
             else:
 
-                if use_boxes:
+                if "hier_mask" in batch:
+                    # HierChainGroundedMapper + HyCoCLIPHierChain: the base box
+                    # inputs plus the annotated rows' hierarchy chains.
+                    box_tokens = tokenizer(batch["box_text"])
+                    hier_kwargs = hier_chain_model_inputs(batch, tokenizer)
+                    for _k in ("hier_index", "hier_rows", "hier_scores", "hier_pair_mask"):
+                        hier_kwargs[_k] = hier_kwargs[_k].to(device)
+                    output_dict = model(batch["image"].to(device),
+                                        batch["box_image"].to(device),
+                                        tokens,
+                                        box_tokens,
+                                        step=iteration,
+                                        total_steps=_C.train.num_iterations,
+                                        **hier_kwargs)
+                elif use_boxes:
                     box_tokens = tokenizer(batch["box_text"])
                     output_dict = model(batch["image"].to(device),
                                         batch["box_image"].to(device),

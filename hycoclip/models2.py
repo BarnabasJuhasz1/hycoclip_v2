@@ -1039,6 +1039,14 @@ class HyCoCLIP(MERU):
                 num_iterations for domain or reversed/batch arms to anneal
                 correctly instead of running frozen at their step-0 values.
         """
+        return self._forward_with_feats(images, box_images, tokens, box_tokens, step, total_steps)[0]
+
+    def _forward_with_feats(
+        self, images: torch.Tensor, box_images: torch.Tensor,
+        tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
+        step: int = 0, total_steps: int = 1,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """`forward`, also returning the local Lorentz features it computed."""
         with torch.no_grad():
             # Clamp scaling factors such that they do not up-scale the feature norms.
             # Once `exp(scale) = 1`, they can simply be removed during inference.
@@ -1081,8 +1089,8 @@ class HyCoCLIP(MERU):
             all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
         )
 
-        return loss
-    
+        return loss, {"box_text_feats": box_text_feats, "text_feats": text_feats}
+
     def forward_with_extra_samples(
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
@@ -1353,6 +1361,75 @@ class HyCoCLIP(MERU):
         self.textual_alpha.data = torch.tensor(self.embed_dim**-0.5).log()
         print("Re-initialized projection layers and logit scale parameter.")
 
+
+class HyCoCLIPHierChain(HyCoCLIP):
+    """
+    Domain-mode HyCoCLIP plus a score-weighted HyperHi5 hierarchy chain
+    (`losses.hier_chain_loss`) on the annotated rows of each local batch:
+
+        loss = hycoclip_loss + L_h,   chain = [box_text, H1, H2, H3, H4]
+        [+ caption link T -> box_text inside L_h      (hier.caption_link)]
+        [+ box_text_floor_lambda * L_floor, all rows  (hier.box_text_floor_delta > 0)]
+
+    The base loss is computed exactly as in `HyCoCLIP.forward`. The hierarchy
+    strings go through the same `encode_text(..., project=True)` path as
+    box_text, and the chain uses the same annealed theta_max as the base terms.
+    Nothing is all-gathered for the hierarchy term, and no output keys are added.
+    """
+
+    def __init__(self, *args, hier: DictConfig | dict | None = None, **kwargs):
+        """
+        Args:
+            hier: The config's `hier` block (see `losses.HIER_CHAIN_FIELDS`).
+            Other args are the same as `HyCoCLIP`.
+        """
+        super().__init__(*args, **kwargs)
+        if hier is None:
+            raise ValueError("HyCoCLIPHierChain needs a `hier` config block.")
+        if self.loss_fn_name != "hycoclip_loss":
+            raise ValueError(f"HyCoCLIPHierChain only supports loss_fn='hycoclip_loss' (got {self.loss_fn_name!r}).")
+        self.hier_cfg = losses.check_hier_chain_cfg(hier, self.entailment_cfg.aperture)
+
+    def forward(
+        self, images: torch.Tensor, box_images: torch.Tensor,
+        tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
+        step: int = 0, total_steps: int = 1,
+        hier_tokens: list[torch.Tensor] | None = None,
+        hier_index: torch.Tensor | None = None,
+        hier_rows: torch.Tensor | None = None,
+        hier_scores: torch.Tensor | None = None,
+        hier_pair_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """
+        Args:
+            hier_tokens: Tokens of the unique hierarchy strings of this batch.
+            hier_index: (n_ann, 4) position of row r / level k in `hier_tokens`.
+            hier_rows: (n_ann,) local batch rows that carry a hierarchy.
+            hier_scores, hier_pair_mask: (n_ann, 4) pair scores / valid pairs.
+            See `HyCoCLIP.forward` for the other args, and
+            `webdataset_mapper.hier_chain_model_inputs` for how these are built.
+        """
+        output, feats = self._forward_with_feats(images, box_images, tokens, box_tokens, step, total_steps)
+        if self.hier_cfg.box_text_floor_delta > 0:
+            # Every local box text, annotated or not, so also when n_ann == 0.
+            output["loss"] = output["loss"] + self.hier_cfg.box_text_floor_lambda * losses.box_text_floor_loss(
+                feats["box_text_feats"], self.curv.exp(), self.hier_cfg, self.entailment_cfg.aperture,
+            )
+        if hier_rows is None or hier_rows.numel() == 0:
+            # n_ann == 0: L_h = 0. The text encoder is still used by the base
+            # loss, so the set of used parameters is unchanged.
+            return output
+
+        hier_feats = self.encode_text(hier_tokens, project=True)
+        chain = torch.cat([feats["box_text_feats"][hier_rows].unsqueeze(1), hier_feats[hier_index]], dim=1)
+        caption = feats["text_feats"][hier_rows] if self.hier_cfg.caption_link else None
+        theta_max_now = losses.theta_max_at(step, total_steps, self.entailment_cfg.aperture)
+        L_h = losses.hier_chain_loss(
+            chain, hier_scores, hier_pair_mask, self.curv.exp(), theta_max_now,
+            self.hier_cfg, self.entailment_cfg.aperture, caption,
+        )
+        output["loss"] = output["loss"] + L_h
+        return output
 
 
 class HyCoCLIP_Re_Weight(MERU):

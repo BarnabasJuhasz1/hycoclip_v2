@@ -498,12 +498,21 @@ def entailment_loss(
     # hinges, same 0.5*sum aggregation -- an existing M0 checkpoint was
     # trained against exactly this, in every arm (meru or domain aperture,
     # negatives on or off), so it must stay bit-identical.
-    total = 0.5 * (
+    pos_sum = (
         text_image_entailment_loss
         + box_text_image_entailment_loss
         + cross_image_entailment_loss
         + cross_text_entailment_loss
     )
+    # Optional fifth pair (`pos_box_text_image`, default off): box text entails
+    # the FULL image, h(Tbox ⊒ I) = mean_i relu(Xi(Tbox_i, I_i) - omega(Tbox_i)).
+    # Same per-pair weight (0.5) and mean as the four above, so theirs are
+    # unchanged; aperture = the box_text_image pair's own (global_theta). No
+    # negative term and no logging key for it.
+    if cfg.get("pos_box_text_image", False):
+        _box_text_full_image_angle = L.oxy_angle(box_text_feats, image_feats, _curv)
+        pos_sum = pos_sum + torch.clamp(_box_text_full_image_angle - _box_ap, min=0).mean()
+    total = 0.5 * pos_sum
 
     result = {
         "text_image_entailment_loss": text_image_entailment_loss,
@@ -1212,6 +1221,172 @@ def hycoclip_deep_cfg_loss(image_feats, text_feats, box_image_feats, box_text_fe
                 logging[_k] = entailment[_k]
 
     return {"loss": loss, "logging": logging}
+
+
+# Score-weighted hierarchy chain (`models2.HyCoCLIPHierChain`). Every field is
+# required in the config's `hier` block; nothing is defaulted.
+HIER_CHAIN_FIELDS: tuple[str, ...] = (
+    "lambda_chain", "lambda_rad", "delta", "s0", "eta_hi", "eta_lo",
+    "use_scores", "eta_mode", "use_proposed", "top_floor_delta", "d2_weight",
+)
+# Optional `hier` fields, filled in with these off-defaults when absent (configs
+# and checkpoints from before they existed keep their exact loss):
+#   caption_link: one extra link per annotated box, child = caption T, parent = box text.
+#   box_text_floor_delta / _lambda: floor guard on every local box text (models2).
+HIER_CHAIN_OPTIONAL: dict = {"caption_link": False, "box_text_floor_delta": 0.0, "box_text_floor_lambda": 0.0}
+
+
+def check_hier_chain_cfg(cfg, aperture_cfg: DictConfig) -> DictConfig:
+    """
+    Validate a `hier` block against the run's aperture config; returns it as a
+    DictConfig. The cone check uses the strictest case, theta_max at its initial
+    pi/2, where omega(rho_min) = asin(rho_min / sinh(rho_min)) (76.8 deg at 0.4):
+    `eta_hi * omega` must stay below pi/2 or the hinge could never be satisfied.
+    """
+    cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True) if isinstance(cfg, DictConfig) else dict(cfg))
+    missing = [f for f in HIER_CHAIN_FIELDS if f not in cfg]
+    if missing:
+        raise ValueError(f"hier config is missing {missing}")
+    for field, default in HIER_CHAIN_OPTIONAL.items():
+        if field not in cfg:
+            cfg[field] = default
+    if cfg.box_text_floor_delta < 0 or (cfg.box_text_floor_delta > 0 and cfg.box_text_floor_lambda <= 0):
+        raise ValueError(f"hier.box_text_floor_delta={cfg.box_text_floor_delta} needs delta >= 0, and "
+                         f"box_text_floor_lambda > 0 when delta > 0 (got {cfg.box_text_floor_lambda})")
+    if aperture_cfg.mode != "domain":
+        raise ValueError(f"hier_chain_loss needs aperture.mode='domain' (got {aperture_cfg.mode!r})")
+    if cfg.eta_mode not in ("score", "const"):
+        raise ValueError(f"hier.eta_mode must be 'score' or 'const' (got {cfg.eta_mode!r})")
+    if not 0.0 <= cfg.s0 < 1.0:
+        raise ValueError(f"hier.s0 must be in [0, 1) (got {cfg.s0})")
+    worst = cfg.eta_hi * math.asin(math.sin(math.pi / 2) * aperture_cfg.rho_min / math.sinh(aperture_cfg.rho_min))
+    if not worst < math.pi / 2:
+        raise ValueError(f"hier.eta_hi={cfg.eta_hi} makes eta_hi * omega(rho_min) = {math.degrees(worst):.1f} deg "
+                         f">= 90 deg at theta_max = pi/2; the chain hinge could never be satisfied.")
+    return cfg
+
+
+def hier_radius(x: torch.Tensor, curv) -> torch.Tensor:
+    """u(x) = asinh(sqrt(c) * ||x_space||) = sqrt(c) * d_geo(O, x), the probe's u_geo."""
+    return torch.asinh(curv.sqrt() * L.safe_norm(x))
+
+
+def hier_score_weight(scores: torch.Tensor, cfg) -> torch.Tensor:
+    """s_hat = clip((s - s0) / (1 - s0), 0, 1), or 1 when `use_scores` is off."""
+    if not cfg.use_scores:
+        return torch.ones_like(scores)
+    return ((scores - cfg.s0) / (1.0 - cfg.s0)).clamp(0.0, 1.0)
+
+
+def hier_eta(s_hat: torch.Tensor, cfg) -> torch.Tensor:
+    """eta(s_hat) = eta_hi - (eta_hi - eta_lo) * s_hat, or eta_hi when `eta_mode` is 'const'."""
+    if cfg.eta_mode == "const":
+        return torch.full_like(s_hat, cfg.eta_hi)
+    return cfg.eta_hi - (cfg.eta_hi - cfg.eta_lo) * s_hat
+
+
+@torch.autocast(device_type=_device_type, enabled=False)
+def hier_chain_terms(chain, scores, pair_mask, curv, theta_max_now: float, cfg, aperture_cfg: DictConfig,
+                     caption=None) -> dict:
+    """
+    Per-pair quantities of the hierarchy chain, shared by `hier_chain_loss`
+    (training) and `scripts/deep_hierarchy_probe.py hierchain` (offline), so the
+    probe can never diverge from what training optimises.
+
+    Args:
+        chain: (n_ann, 5, D) Lorentz points [box_text, H1, H2, H3, H4].
+        scores: (n_ann, 4) pair scores; pair l is (child=chain[:, l], parent=chain[:, l+1]).
+        pair_mask: (n_ann, 4) bool, valid pairs.
+        theta_max_now: the current annealed theta_max (same as the base terms).
+        caption: (n_ann, D) caption T of each row, or None. When given, adds the
+            caption link (child = caption, parent = chain[:, 0] = box text) with
+            s_hat = 1 and eta = eta_hi, always valid: keys `cap_*`.
+
+    Only valid pairs are evaluated: they are index-selected first, so an invalid
+    (e.g. co-located) pair never enters an angle computation.
+    """
+    chain = chain.float()
+    scores = scores.float()
+    curv = curv.float() if torch.is_tensor(curv) else torch.tensor(float(curv), device=chain.device)
+    rows, levels = pair_mask.to(chain.device).nonzero(as_tuple=True)
+    child = chain[rows, levels]
+    parent = chain[rows, levels + 1]
+
+    s_hat = hier_score_weight(scores[rows, levels], cfg)
+    eta = hier_eta(s_hat, cfg)
+    omega = aperture(parent, curv, aperture_cfg, theta_max_now)   # NOT detached
+    xi = L.oxy_angle(parent, child, curv)                         # (parent, child)
+    u_parent, u_child = hier_radius(parent, curv), hier_radius(child, curv)
+
+    terms = {
+        "n_ann": chain.shape[0], "rows": rows, "levels": levels,
+        "s_hat": s_hat, "eta": eta, "omega": omega, "xi": xi,
+        "u_parent": u_parent, "u_child": u_child,
+        "hinge": torch.clamp(xi - eta * omega, min=0),
+        "margin": torch.clamp(u_parent - u_child + cfg.delta, min=0),
+        "top": None, "d2": None, "cap_hinge": None, "cap_margin": None,
+    }
+    if caption is not None:
+        box, caption = chain[:, 0], caption.float()
+        u_box, u_cap = hier_radius(box, curv), hier_radius(caption, curv)
+        terms.update(
+            cap_xi=L.oxy_angle(box, caption, curv), cap_omega=aperture(box, curv, aperture_cfg, theta_max_now),
+            cap_u_parent=u_box, cap_u_child=u_cap,
+        )
+        terms["cap_hinge"] = torch.clamp(terms["cap_xi"] - cfg.eta_hi * terms["cap_omega"], min=0)
+        terms["cap_margin"] = torch.clamp(u_box - u_cap + cfg.delta, min=0)
+    if cfg.top_floor_delta > 0:
+        terms["top"] = torch.clamp(aperture_cfg.rho_min + cfg.top_floor_delta - hier_radius(chain[:, 4], curv), min=0)
+    if cfg.d2_weight > 0:
+        terms["d2"] = L.elementwise_dist(parent, child, curv).square()
+    return terms
+
+
+def reduce_hier_chain_terms(terms: dict, cfg) -> dict:
+    """L_chain, L_rad, L_d2 and L_h from `hier_chain_terms`, normalised by n_ann."""
+    denom = max(1, terms["n_ann"])
+    L_chain = 0.25 * (terms["s_hat"] * terms["hinge"]).sum() / denom
+    L_rad = 0.25 * (terms["s_hat"] * terms["margin"]).sum() / denom
+    if terms["cap_hinge"] is not None:
+        # Caption link: same 1/(4 n_ann) prefactor, s_hat = 1; links 0-3 keep their weights.
+        L_chain = L_chain + 0.25 * terms["cap_hinge"].sum() / denom
+        L_rad = L_rad + 0.25 * terms["cap_margin"].sum() / denom
+    if terms["top"] is not None:
+        L_rad = L_rad + terms["top"].sum() / denom
+    L_h = cfg.lambda_chain * L_chain + cfg.lambda_rad * L_rad
+    L_d2 = None
+    if terms["d2"] is not None:
+        L_d2 = 0.25 * terms["d2"].sum() / denom
+        L_h = L_h + cfg.d2_weight * L_d2
+    return {"L_chain": L_chain, "L_rad": L_rad, "L_d2": L_d2, "L_h": L_h}
+
+
+def hier_chain_loss(chain, scores, pair_mask, curv, theta_max_now: float, cfg, aperture_cfg: DictConfig,
+                    caption=None) -> torch.Tensor:
+    """
+    Score-weighted hierarchy-chain loss (float32), one scalar:
+
+        L_h = lambda_chain * L_chain + lambda_rad * L_rad [+ d2_weight * L_d2]
+        L_chain = 1/4 sum_l sum_i v * s_hat * relu(Xi(p, ch) - eta(s_hat) * omega(p)) / n_ann
+        L_rad   = 1/4 sum_l sum_i v * s_hat * relu(u(p) - u(ch) + delta) / n_ann  [+ top-floor term]
+
+    With `caption` (hier.caption_link) both also get the link Tbox ⊒ T with
+    s_hat = 1, eta = eta_hi. See `hier_chain_terms` for the per-pair quantities.
+    """
+    return reduce_hier_chain_terms(
+        hier_chain_terms(chain, scores, pair_mask, curv, theta_max_now, cfg, aperture_cfg, caption), cfg
+    )["L_h"]
+
+
+@torch.autocast(device_type=_device_type, enabled=False)
+def box_text_floor_loss(box_text_feats, curv, cfg, aperture_cfg: DictConfig) -> torch.Tensor:
+    """
+    Floor guard on every local box text (hier.box_text_floor_delta > 0), annotated or not:
+
+        L_floor = 1/B_loc sum_i relu(rho_min + Delta - u(Tbox_i))
+    """
+    u = hier_radius(box_text_feats.float(), curv.float())
+    return torch.clamp(aperture_cfg.rho_min + cfg.box_text_floor_delta - u, min=0).mean()
 
 
 @torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)

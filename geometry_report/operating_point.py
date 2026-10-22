@@ -105,7 +105,7 @@ def radius_conventions(npz, entity: str) -> dict:
         "u_sp_stats": _stats(u_sp),
         "H_stats": _stats(H),
         "pct_above_distortion_marker": 100.0 * float(np.mean(u_sp > DISTORTION_10PCT_U_SP)),
-        "pct_above_nonlocal_marker": 100.0 * float(np.mean(u_sp >= NONLOCAL_U_SP)),
+        "pct_above_nonlocal_marker": 100.0 * float(np.mean(u_sp > NONLOCAL_U_SP)),
     }
 
 

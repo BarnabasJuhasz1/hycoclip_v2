@@ -387,7 +387,8 @@ def _fine_coarse_group_index(sample_keys: list[str]) -> np.ndarray:
 
 
 def number5_wordnet_report(npz, D_tree: np.ndarray, entity: str = "full_text", R: int = 10000, seed: int = 0,
-                            mde_replicates: int = 1000, mde_seed: int = 1, leaf_only: bool = False) -> dict:
+                            mde_replicates: int = 1000, mde_seed: int = 1, leaf_only: bool = False,
+                            radius: str = "rho_sp") -> dict:
     """Number 5 on REAL data: `D_tree` (n_nodes, n_nodes) is a precomputed
     WordNet path-distance matrix (see geometry_report/cifar100_wordnet.py),
     in the SAME node order as `npz["sample_key"]` (cifar100_hier's 120
@@ -411,12 +412,19 @@ def number5_wordnet_report(npz, D_tree: np.ndarray, entity: str = "full_text", R
     SUPERCLASS index (0..19, `_fine_coarse_group_index`) rather than the
     all-pairs call's coarse/fine indicator, which is constant (hence
     useless for planting) once no coarse nodes remain in the pool.
+
+    `radius`: "rho_sp" (default) is the paper's Eq. 5 exactly, |rho_i - rho_j|
+    with rho the Lorentz spatial norm (scaled by sqrt(c), which R^2 ignores).
+    "d_geo" is the earlier tangent-norm variant (u_geo = asinh(u_sp)), kept
+    for comparison with results produced before the paper alignment.
     """
     spatial = np.asarray(npz[f"{entity}/spatial"], dtype=np.float64)
-    d_geo = np.asarray(npz[f"{entity}/d_geo"], dtype=np.float64)
+    if radius not in ("rho_sp", "d_geo"):
+        raise ValueError(f"radius must be 'rho_sp' or 'd_geo', got {radius!r}")
+    r = np.asarray(npz[f"{entity}/{radius}"], dtype=np.float64)
     curv = float(npz["curv"])
     sqrt_c = math.sqrt(curv) if curv > 0 else 1.0
-    u_geo = sqrt_c * d_geo
+    u_geo = sqrt_c * r   # named u_geo for _core_number5's signature; u_sp when radius="rho_sp"
 
     sample_keys = [str(k) for k in npz["sample_key"]]
 

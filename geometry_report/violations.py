@@ -60,6 +60,18 @@ Two threshold conventions, always in separate, clearly labelled columns:
   it here would make "trained slack" mean something different per arm and
   undefined for the M0 sanity check below.
 
+The paper's Number 3 (Sec. 7.5, Table 14) is the eta=1 pair of rates ONLY, and
+its stated purpose is "so trivially satisfied constraints are visible": a low
+viol_p2c under a parent cone that is already a half-space (aper saturated at
+pi/2) is "near-trivial containment, not learned order" (Sec. 5.2), and a
+viol_c2p near 100% is "a directionality check rather than evidence for or
+against hierarchy" (a modality norm offset produces it too). So every column
+also reports `parent_sat` / `child_sat` -- the fraction of parent / child
+apertures with omega >= pi/2 - 0.01 (Table 14's saturation definition, an
+absolute half-space test, so it is 0 for a domain-mode cone capped at
+theta_max < pi/2) -- and the verdict calls a low viol_p2c "trivial" whenever
+the parent cone is saturated, never "directed structure detected".
+
 Derived per pair, per column: `directionality = viol_c2p - viol_p2c`, with a
 shuffle null (child re-paired to a uniformly random parent within the SAME
 two entity-type pools, R draws -- `--R`, default 2000) giving `delta`
@@ -95,9 +107,13 @@ _CANONICAL_PAIR_KIND = {name: thresh_field for name, _, _, thresh_field in _MERU
 LOW = 0.05
 HIGH = 0.95
 Z_DETECT = 1.6
+# Table 14: "Saturation is defined by omega >= pi/2 - 0.01" -- a half-space cone.
+HALF_SPACE_MARGIN = 0.01
+PARENT_SATURATED = 0.5   # majority of parent cones are half-spaces
 
-VERDICT_TABLE_TEXT = """  both < 5%                       -> "vacuous: cones contain everything"
-  both > 95%                      -> "vacuous: cones contain nothing"
+VERDICT_TABLE_TEXT = """  p2c low, parent cone saturated (>=50% at pi/2) -> "trivial: parent cone is a half-space"
+  both < 5%                       -> "vacuous: cones contain everything"
+  both > 95%                      -> "active, unmet: neither cone contains the other"
   p2c low, c2p high, z > 1.6      -> "directed structure detected"
   otherwise                       -> "misaligned\""""
 
@@ -173,14 +189,22 @@ def shuffle_null(parent_spatial, child_spatial, parent_aper, child_aper, curv_t,
     return deltas
 
 
-def verdict(p2c_frac: float, c2p_frac: float, z: float) -> str:
+def verdict(p2c_frac: float, c2p_frac: float, z: float, parent_sat: float = 0.0) -> str:
+    if p2c_frac < LOW and parent_sat >= PARENT_SATURATED:
+        return "trivial: parent cone is a half-space (low p2c is near-trivial containment, not order)"
     if p2c_frac < LOW and c2p_frac < LOW:
         return "vacuous: cones contain everything"
     if p2c_frac > HIGH and c2p_frac > HIGH:
-        return "vacuous: cones contain nothing"
+        return "active, unmet: neither cone contains the other"
     if p2c_frac < LOW and c2p_frac > HIGH and z > Z_DETECT:
         return "directed structure detected"
     return "misaligned"
+
+
+def half_space_fraction(aper, multiplier: float) -> float:
+    """Fraction of cones at Table 14's saturation, omega >= pi/2 - 0.01, for the
+    threshold actually compared against (aper * multiplier)."""
+    return float(((aper * multiplier) >= math.pi / 2 - HALF_SPACE_MARGIN).double().mean())
 
 
 def _column_stats(parent_spatial, child_spatial, parent_aper, child_aper, curv_t, multiplier: float,
@@ -188,6 +212,8 @@ def _column_stats(parent_spatial, child_spatial, parent_aper, child_aper, curv_t
     viol_p2c, viol_c2p = violation_fractions(parent_spatial, child_spatial, parent_aper, child_aper, curv_t, multiplier)
     p2c_frac = float(viol_p2c.double().mean())
     c2p_frac = float(viol_c2p.double().mean())
+    parent_sat = half_space_fraction(parent_aper, multiplier)
+    child_sat = half_space_fraction(child_aper, multiplier)
     observed_directionality = c2p_frac - p2c_frac
 
     null = shuffle_null(parent_spatial, child_spatial, parent_aper, child_aper, curv_t, multiplier, R=R, seed=seed)
@@ -201,12 +227,14 @@ def _column_stats(parent_spatial, child_spatial, parent_aper, child_aper, curv_t
         "R": R,
         "viol_p2c": p2c_frac,
         "viol_c2p": c2p_frac,
+        "parent_sat": parent_sat,
+        "child_sat": child_sat,
         "directionality": observed_directionality,
         "null_mean": null_mean,
         "null_std": null_std,
         "delta": delta,
         "z": z,
-        "verdict": verdict(p2c_frac, c2p_frac, z),
+        "verdict": verdict(p2c_frac, c2p_frac, z, parent_sat),
     }
 
 
@@ -260,7 +288,7 @@ def _table13_check(report: dict) -> str | None:
     ok = dev_p2c <= _TABLE13_TOLERANCE_PCT and dev_c2p <= _TABLE13_TOLERANCE_PCT
     status = "OK" if ok else "DEVIATES -- check the extraction, not HyCoCLIP"
     return (
-        f"M0/Table 13 sanity check (meru mode, text_image, eta=1): expected t->i(p2c) ~"
+        f"M0/Table 14 sanity check (meru mode, text_image, eta=1): expected t->i(p2c) ~"
         f"{_TABLE13_TEXT_IMAGE_P2C_PCT}%, i->t(c2p) ~{_TABLE13_TEXT_IMAGE_C2P_PCT}% (tolerance "
         f"+-{_TABLE13_TOLERANCE_PCT}pp) -- measured p2c={p2c_pct:.2f}%, c2p={c2p_pct:.2f}%  [{status}]"
     )
@@ -275,19 +303,21 @@ def format_report(report: dict) -> str:
                      f"N={pr['n']}, R={pr['R']})")
         e = pr["eta1"]
         lines.append(
-            f"  eta=1          : viol_p2c={e['viol_p2c']:.4%}  viol_c2p={e['viol_c2p']:.4%}  "
-            f"directionality={e['directionality']:+.4f}  (null {e['null_mean']:+.4f}+-{e['null_std']:.4f}, "
-            f"delta={e['delta']:+.4f}, z={e['z']:.2f})  -> {e['verdict']}"
+            f"  eta=1 [paper]  : viol_p2c={e['viol_p2c']:.2%}  viol_c2p={e['viol_c2p']:.2%}  "
+            f"parent_sat(pi/2)={e['parent_sat']:.1%}  child_sat(pi/2)={e['child_sat']:.1%}  -> {e['verdict']}"
+        )
+        lines.append(
+            f"    [extra, not in paper] directionality={e['directionality']:+.4f}  "
+            f"(null {e['null_mean']:+.4f}+-{e['null_std']:.4f}, delta={e['delta']:+.4f}, z={e['z']:.2f})"
         )
         t = pr["trained_slack"]
         if t is None:
             lines.append("  at trained slack: N/A (not one of the four canonical HyCoCLIP pairs in meru mode)")
         else:
             lines.append(
-                f"  at trained slack (x{t['multiplier']:.3f}): viol_p2c={t['viol_p2c']:.4%}  "
-                f"viol_c2p={t['viol_c2p']:.4%}  directionality={t['directionality']:+.4f}  "
-                f"(null {t['null_mean']:+.4f}+-{t['null_std']:.4f}, delta={t['delta']:+.4f}, z={t['z']:.2f})  "
-                f"-> {t['verdict']}"
+                f"  at trained slack (x{t['multiplier']:.3f}) [extra]: viol_p2c={t['viol_p2c']:.2%}  "
+                f"viol_c2p={t['viol_c2p']:.2%}  parent_sat(pi/2)={t['parent_sat']:.1%}  "
+                f"(z={t['z']:.2f})  -> {t['verdict']}"
             )
         lines.append("")
 
