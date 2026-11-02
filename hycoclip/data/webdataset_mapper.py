@@ -545,6 +545,11 @@ class HierChainGroundedMapper(GroundedDatasetTarMapper):
       hier_texts      4 strings H1..H4 ("" when unannotated)
       hier_scores     (4,) float32 pair scores (zeros when unannotated)
       hier_pair_mask  (4,) bool valid pairs (all False when unannotated)
+
+    With `box_area_folder` set, also:
+
+      box_area_ratio  0-dim float32: drawn-box area / image area from the GRIT
+                      box coordinates, -1 when the box has no matched coordinates
     """
 
     def __init__(
@@ -558,6 +563,7 @@ class HierChainGroundedMapper(GroundedDatasetTarMapper):
         seed: int = 0,
         use_proposed: bool = True,
         hier_folder: str = "datasets/train/HyperHi5/v1/json_pairwise",
+        box_area_folder: str | None = None,
     ):
         """
         Args:
@@ -565,6 +571,10 @@ class HierChainGroundedMapper(GroundedDatasetTarMapper):
                 pairwise scores) for the boxes that have one, else `original`.
             hier_folder: Directory of per-shard HyperHi5 JSONs, named to match
                 the TAR shards (`00000.json` for `00000.tar`).
+            box_area_folder: Directory of per-shard box-area JSONs
+                (`{key: [ratio of parent000, parent001, ...]}`, null = unmatched),
+                written by `scripts/build_grit_box_area.py`. None (default)
+                serves no `box_area_ratio`.
             Other args are the same as `GroundedDatasetTarMapper`.
         """
         super().__init__(image_transform=image_transform,
@@ -573,6 +583,11 @@ class HierChainGroundedMapper(GroundedDatasetTarMapper):
         self.annotation_loader = JsonAnnotationLoader(
             folder=hier_folder, annotation_key="text_hierarchy", max_cache_size=8, warn_missing=False,
         )
+        self.box_area_loader = None
+        if box_area_folder is not None:
+            self.box_area_loader = JsonAnnotationLoader(
+                folder=box_area_folder, annotation_key="box_area", max_cache_size=8, warn_missing=False,
+            )
 
     def __call__(self, dataset_dict: dict):
         sample, random_box = self._sample(dataset_dict)
@@ -589,6 +604,10 @@ class HierChainGroundedMapper(GroundedDatasetTarMapper):
         sample["hier_texts"] = texts
         sample["hier_scores"] = torch.tensor(scores, dtype=torch.float32)
         sample["hier_pair_mask"] = torch.tensor(pair_valid, dtype=torch.bool)
+        if self.box_area_loader is not None:
+            areas = self.box_area_loader(dataset_dict)["box_area"]
+            ratio = areas[random_box] if areas and random_box < len(areas) else None
+            sample["box_area_ratio"] = torch.tensor(-1.0 if ratio is None else ratio, dtype=torch.float32)
         return sample
 
 

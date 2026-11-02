@@ -8,49 +8,29 @@ image and class embeddings.
         --config <run>/config.yaml --checkpoint <run>/checkpoint_00020000.pth \
         --arm <name> --modes dist,ang,radial --out output_validation/zeroshot_modes.tsv
 
-Reused, not reimplemented: model loading (as scripts/evaluate.py), the two
-evaluators' own datasets / prompts / data_dir / image transform (instantiated
-from their configs), image encoding (`classification._encode_dataset`,
-project=True), class names (`CLASS_NAMES`), the tokenizer, the accuracy metric
-(`MulticlassAccuracy(NUM_CLASSES[d])`, i.e. torchmetrics' macro / mean
-per-class accuracy), and the hierarchical metrics
-(`hierarchical_metrics.hierarchical_based_metrics` with the same synset order,
-ancestor indices and WordNet graph).
+Everything is the evaluators' own code, so `--classifier hyperbolic --modes dist`
+here and scripts/evaluate.py (configs/eval_zero_shot_classification.py and
+configs/eval_hierarchical_metrics.py) give identical numbers: datasets / prompts /
+data_dir / image transform / batch size come from the evaluators (instantiated from
+their configs), image encoding is `ZeroShotClassificationEvaluator._encode_images`,
+accuracy is `classification.macro_accuracy` (torchmetrics' macro / mean per-class
+accuracy), the hierarchical metrics are `hierarchical_metrics.ImageNetHierarchy`, and
+class embeddings, scores and predictions are `hycoclip.evaluation.scoring` (see that
+module for dist / ang / radial). Hyperbolic models only. What this script adds: the
+radial mode, the "existing" classifier, the u statistics, and --check.
 
-IMPORTANT -- which class embeddings the existing eval actually used.
-classification.py / hierarchical_metrics.py branch on
-`isinstance(model, hycoclip.models.HyCoCLIP | MERU)`. Every run built from
-`hycoclip.models2` FAILS that test (models2 defines its own class hierarchy), so
-the existing eval took the CLIP branch for them:
-    class = normalize(mean(normalize(encode_text(prompts, project=False))))
-    score = x~ . class          (x~ = image spatial component, project=True)
-Because |x~| is constant per image, argmax of that score == argmax of the
-cosine: the stored numbers are effectively ANGLE-ONLY scores against a
-unit-norm Euclidean prompt average. They are not Lorentz-distance numbers.
+Class embeddings (`scoring.class_embeddings`):
+  --classifier hyperbolic (default): tangent-space prompt mean -> * textual_alpha.exp()
+      -> losses.enforce_domain -> exp_map0, as evaluate.py now does. Valid for all modes.
+  --classifier existing: normalize(mean(normalize(encode_text(prompts, project=False)))),
+      what evaluate.py used for every hycoclip.models2 model before 2026-10-22
+      (classification.py tested isinstance against hycoclip.models only, so models2
+      models took the CLIP branch; score x~ . class, i.e. angle-only). Unit-norm
+      Euclidean vectors, so only mode "ang" is meaningful (others refused).
 
-So this script has two class-embedding constructions, both taken verbatim from
-the two branches of the existing code:
-  --classifier hyperbolic (default): the existing HyCoCLIP/MERU branch --
-      mean of encode_text(project=False) over prompts (tangent space, NOT
-      normalized) -> * textual_alpha.exp() -> exp_map0 -- with
-      losses.enforce_domain inserted before exp_map0 exactly where
-      models2.encode_text applies it (no-op unless aperture mode == "domain"),
-      so class embeddings live on the same manifold as the image embeddings.
-      Valid for all modes.
-  --classifier existing: the CLIP branch the existing eval ran for models2.
-      Unit-norm Euclidean vectors, so only mode "ang" is meaningful (dist and
-      radial would treat a unit vector as a hyperboloid point; refused).
-
-Scores (S[image, class], prediction = argmax, ties -> lowest class index,
-float64 on CPU; lorentz.py's @torch.autocast(device_type="cuda", dtype=float32)
-would downcast float64 on GPU but leaves CPU ops alone):
-  dist   : -d_L via lorentz.pairwise_dist(eps=1e-7)
-  ang    : cosine of the spatial components
-  radial : -|u(x) - u(c)|, u = asinh(sqrt(kappa) |x~|)  (diagnostic)
-
---check runs (a) classifier=existing + ang, which reproduces the stored
-numbers (same argmax as the existing x~ . class score), compared against the
-c12@20k reference, and (b) classifier=hyperbolic + dist, the Lorentz protocol.
+--check runs (a) classifier=existing + ang, which reproduces the pre-fix stored
+numbers, compared against the c12@20k reference, and (b) classifier=hyperbolic + dist,
+the Lorentz protocol.
 
 Extra statistics (hyperbolic classifier, per dataset) go to <out>_ustats.tsv:
 median / p5 / p95 of the class embeddings' u, and the Spearman correlation
@@ -67,27 +47,26 @@ import numpy as np
 import torch
 from hydra.utils import instantiate
 from scipy.stats import spearmanr
-from torch.nn import functional as F
-from torch.utils.data import DataLoader
 from torchmetrics.classification import MulticlassAccuracy
 
-from hycoclip import lorentz as L
-from hycoclip import losses
 from hycoclip.config import LazyConfig, LazyFactory
-from hycoclip.evaluation import hierarchical_metrics as HM
+from hycoclip.evaluation import scoring as S
 from hycoclip.evaluation.catalog import DatasetCatalog
 from hycoclip.evaluation.class_names import CLASS_NAMES
-from hycoclip.evaluation.classification import _encode_dataset
+from hycoclip.evaluation.classification import macro_accuracy
+from hycoclip.evaluation.hierarchical_metrics import ImageNetHierarchy
 from hycoclip.tokenizer import Tokenizer
 from hycoclip.utils.checkpointing import CheckpointManager
 
 MODES = ("dist", "ang", "radial")
 CLASSIFIERS = ("hyperbolic", "existing")
-HIER_KEYS = ("TIE", "LCA", "J", "PH", "RH")
+ENSEMBLE = {"hyperbolic": "tangent", "existing": "euclidean"}
+HIER_KEYS = ImageNetHierarchy.KEYS
 
-# c12 @ 20k, existing eval (eval_zero_shot_classification.json + hierarchical-metrics log line).
+# c12 @ 20k, pre-fix evaluate.py (eval_zero_shot_classification.json + the hierarchical-metrics
+# log line in _stdout/slurm-20260927_184804.out).
 CHECK_REF_C12 = {"imagenet": 19.7, "acc_mean": 28.58,
-                 "TIE": 5.618, "LCA": 3.005, "J": 0.650, "PH": 0.759, "RH": 0.753}
+                 "TIE": 5.681, "LCA": 3.005, "J": 0.650, "PH": 0.759, "RH": 0.753}
 # Half a unit of the reference's printed precision, plus slack for a few fp32 (stored run, GPU)
 # vs float64 (here, CPU) near-tie flips among 50k ImageNet images.
 CHECK_TOL = {"imagenet": 0.1, "acc_mean": 0.01, "TIE": 0.002, "LCA": 0.002, "J": 0.001, "PH": 0.001, "RH": 0.001}
@@ -104,89 +83,14 @@ _AA("--out", default="output_validation/zeroshot_modes.tsv",
     help="Main TSV (appended). The u statistics go to <out stem>_ustats.tsv.")
 _AA("--cls-config", default="configs/eval_zero_shot_classification.py")
 _AA("--hier-config", default="configs/eval_hierarchical_metrics.py")
-_AA("--chunk", type=int, default=4096, help="Images per score-matrix chunk.")
+_AA("--chunk", type=int, default=S.CLS_CHUNK, help="Images per score-matrix chunk.")
 _AA("--check", action="store_true",
     help="Run classifier=existing+ang (reproduces the stored numbers) and classifier=hyperbolic+dist, "
          f"print accuracies and hierarchical metrics, compare with the c12@20k reference. Writes nothing.")
 
 
-# ---------------------------------------------------------------- embeddings
-def _enforce_domain(model, feats: torch.Tensor) -> torch.Tensor:
-    cfg = getattr(model, "entailment_cfg", None)
-    if cfg is None or "aperture" not in cfg:
-        return feats
-    return losses.enforce_domain(feats[None], model.curv.exp(), cfg.aperture)[0]
-
-
-@torch.inference_mode()
-def build_classifier(model, tokenizer, class_names, prompts, kind: str) -> torch.Tensor:
-    """Prompt-averaged class embeddings, one of the two existing branches. Returns CPU float64."""
-    all_class_feats = []
-    for name in class_names:
-        class_prompt_tokens = tokenizer([_pt.format(name) for _pt in prompts])
-        class_feats = model.encode_text(class_prompt_tokens, project=False)
-        if kind == "hyperbolic":
-            # Existing HyCoCLIP/MERU branch: ensemble in the tangent space, then project.
-            class_feats = class_feats.mean(dim=0)
-            class_feats = class_feats * model.textual_alpha.exp()
-            class_feats = _enforce_domain(model, class_feats)   # as models2.encode_text
-            class_feats = L.exp_map0(class_feats, model.curv.exp())
-        else:
-            # Existing CLIP branch (what models2 runs actually got): normalize -> average -> normalize.
-            class_feats = F.normalize(class_feats, dim=-1)
-            class_feats = class_feats.mean(dim=0)
-            class_feats = F.normalize(class_feats, dim=-1)
-        all_class_feats.append(class_feats)
-    return torch.stack(all_class_feats, dim=0).double().cpu()
-
-
-def u_of(x: torch.Tensor, kappa: float) -> torch.Tensor:
-    return torch.asinh(np.sqrt(kappa) * x.norm(dim=-1))
-
-
-def score_fn(mode: str, kappa: float):
-    kappa_t = torch.tensor(kappa, dtype=torch.float64)
-    if mode == "dist":
-        return lambda x, c: -L.pairwise_dist(x, c, kappa_t, eps=1e-7)
-    if mode == "ang":
-        def _ang(x, c):
-            xn = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-            cn = c / c.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-            return xn @ cn.T
-        return _ang
-    if mode == "radial":
-        return lambda x, c: -(u_of(x, kappa)[:, None] - u_of(c, kappa)[None, :]).abs()
-    raise ValueError(mode)
-
-
-def predict(image_feats: torch.Tensor, classifier: torch.Tensor, score, chunk: int) -> torch.Tensor:
-    # torch.argmax returns the FIRST maximal index -> ties broken by class index.
-    return torch.cat([score(_x, classifier).argmax(dim=-1) for _x in image_feats.split(chunk)])
-
-
-# ------------------------------------------------------------------- metrics
-def macro_accuracy(preds, labels, num_classes: int) -> float:
-    return float(MulticlassAccuracy(num_classes)(preds, labels)) * 100.0
-
-
 def per_class_accuracy(preds, labels, num_classes: int) -> np.ndarray:
     return MulticlassAccuracy(num_classes, average="none")(preds, labels).numpy() * 100.0
-
-
-class Hierarchy:
-    """The existing hierarchical-metrics inputs, loaded once."""
-
-    def __init__(self):
-        import pickle
-        self.synset_order = pickle.load(open(HM.IMAGENET_SYNSET_ORDER, "rb"))
-        self.ancestors = pickle.load(open(HM.ANCESTOR_INDICES, "rb"))
-        self.graph = HM.create_nx_graph_from_edges(HM.IMAGENET_WORDNET_GRAPH)
-
-    def metrics(self, preds: torch.Tensor, labels: torch.Tensor) -> dict[str, float]:
-        # The existing eval sums these per 256-batch and divides by the total; one call is identical.
-        tie, lca, jac, hp, hr, n = HM.hierarchical_based_metrics(
-            preds, labels, self.ancestors, self.graph, self.synset_order)
-        return dict(zip(HIER_KEYS, (tie / n, lca / n, jac / n, hp / n, hr / n)))
 
 
 # ---------------------------------------------------------------------- main
@@ -237,16 +141,15 @@ def main(_A):
     device = torch.cuda.current_device() if torch.cuda.is_available() else torch.device("cpu")
     model = LazyFactory.build_model(LazyConfig.load(_A.config), device).eval()
     step = CheckpointManager(model=model).load(_A.checkpoint)
-    kappa = float(model.curv.exp().item())
+    if S.embedding_space(model) != "hyperbolic":
+        raise SystemExit(f"{type(model).__name__} is Euclidean: use scripts/evaluate.py (mode ang = cosine).")
+    kappa = S.curvature(model)
     arm = _A.arm or os.path.basename(os.path.dirname(os.path.abspath(_A.checkpoint)))
     print(f"[eval_zeroshot_modes] arm={arm} step={step} kappa={kappa:.6f} model={type(model).__module__}."
           f"{type(model).__name__} runs={runs}", flush=True)
-    if type(model).__module__ != "hycoclip.models2":
-        print("[eval_zeroshot_modes] NOTE: not a hycoclip.models2 model -- for this class the existing eval took "
-              "the hyperbolic branch, so classifier=hyperbolic + dist is the existing protocol here.", flush=True)
 
     tokenizer = Tokenizer()
-    hierarchy = Hierarchy()
+    hierarchy = ImageNetHierarchy()
     acc = {run: {} for run in runs}
     hier = {}
     ustat_rows = []
@@ -254,28 +157,25 @@ def main(_A):
     for dname, prompts in cls_ev._datasets_and_prompts.items():
         class_names = CLASS_NAMES[dname]
         n_cls = DatasetCatalog.NUM_CLASSES[dname]
-        loader = DataLoader(DatasetCatalog.build(dname, cls_ev._data_dir, "test", cls_ev._image_transform),
-                            batch_size=64)
-        image_feats, labels = _encode_dataset(loader, model, project=True)
-        image_feats, labels = image_feats.double().cpu(), labels.cpu()
+        image_feats, labels = cls_ev._encode_images(model, dname)
 
-        classifiers = {k: build_classifier(model, tokenizer, class_names, prompts, k)
+        classifiers = {k: S.class_embeddings(model, tokenizer, class_names, prompts, ENSEMBLE[k])
                        for k in {"hyperbolic"} | {k for k, _ in runs}}
 
         for run in runs:
             kind, mode = run
-            preds = predict(image_feats, classifiers[kind], score_fn(mode, kappa), _A.chunk)
+            preds = S.predict(image_feats, classifiers[kind], S.score_fn(mode, kappa), _A.chunk)
             acc[run][dname] = macro_accuracy(preds, labels, n_cls)
             if dname == "imagenet":
                 if list(hier_prompts) != list(prompts):   # hierarchical eval uses its own prompts
-                    hc = build_classifier(model, tokenizer, class_names, hier_prompts, kind)
-                    preds = predict(image_feats, hc, score_fn(mode, kappa), _A.chunk)
+                    hc = S.class_embeddings(model, tokenizer, class_names, hier_prompts, ENSEMBLE[kind])
+                    preds = S.predict(image_feats, hc, S.score_fn(mode, kappa), _A.chunk)
                 hier[run] = hierarchy.metrics(preds, labels)
 
         # u statistics of the (hyperbolic) class embeddings, and u vs per-class accuracy under dist.
         hyp = classifiers["hyperbolic"]
-        u_cls = u_of(hyp, kappa).numpy()
-        dist_preds = predict(image_feats, hyp, score_fn("dist", kappa), _A.chunk)
+        u_cls = S.u_of(hyp, kappa).numpy()
+        dist_preds = S.predict(image_feats, hyp, S.score_fn("dist", kappa), _A.chunk)
         pc_acc = per_class_accuracy(dist_preds, labels, n_cls)
         support = np.bincount(labels.numpy(), minlength=n_cls)[:len(u_cls)] > 0
         rho, p = spearmanr(u_cls[support], pc_acc[:len(u_cls)][support])

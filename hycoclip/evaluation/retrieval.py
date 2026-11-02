@@ -13,20 +13,25 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import torch
 import torchvision.transforms as T
+from loguru import logger
 from tqdm import tqdm
 
-from hycoclip import lorentz as L
 from hycoclip.data.evaluation import CocoCaptions, Flickr30kCaptions
+from hycoclip.evaluation import scoring as S
 from hycoclip.evaluation.catalog import DatasetCatalog
-from hycoclip.models import HyCoCLIP, MERU, CLIPBaseline
 from hycoclip.tokenizer import Tokenizer
 
 
 class ZeroShotRetrievalEvaluator:
     """
     Evaluate trained models for zero-shot image and text retrieval.
+
+    Scores and rankings come from `hycoclip.evaluation.scoring` (shared with
+    scripts/eval_retrieval_modes.py). Results are keyed `<mode>_<dataset>_{t2i,i2t}_r<k>`,
+    plus `<mode>_recall_mean` (mean of all recalls), for every requested mode.
     """
 
     def __init__(
@@ -35,6 +40,7 @@ class ZeroShotRetrievalEvaluator:
         data_dir: str | Path,
         ks: list[int] = [5, 10],
         image_size: int = 224,
+        modes: list[str] | None = None,
     ):
         """
         Args:
@@ -45,83 +51,69 @@ class ZeroShotRetrievalEvaluator:
             ks: Top-k image/text to retrieve for calculating metrics.
             image_size: Resize images to this size for evaluation. All images
                 are _squeezed_ in squares using bicubic interpolation.
+            modes: Scoring rules (see `scoring.MODES`). Default: "dist" for hyperbolic
+                models, "ang" (cosine) for Euclidean ones.
         """
         self._datasets = datasets
         self._data_dir = Path(data_dir).resolve()
         self._ks = ks
         self._image_size = image_size
+        self._modes = modes
         super().__init__()
 
     @torch.inference_mode()
-    def __call__(self, model: HyCoCLIP | MERU | CLIPBaseline) -> dict[str, float]:
+    def __call__(self, model) -> dict[str, float]:
         model = model.eval()
+        space = S.embedding_space(model)
+        modes = S.resolve_modes(space, self._modes)
+        kappa = S.curvature(model)
+        logger.info(f"Zero-shot retrieval: {space} model, kappa={kappa}, modes={modes}")
 
         _resize = (self._image_size, self._image_size)
         image_transform = T.Compose(
             [T.Resize(_resize, T.InterpolationMode.BICUBIC), T.ToTensor()]
         )
 
-        # Collect results per task in this dict:
-        results_dict = {}
-
+        # Encode all images and captions once; every mode scores the same embeddings.
+        encoded = {}
         for dname in self._datasets:
             data_loader = DatasetCatalog.build(
                 dname, self._data_dir, "test", image_transform
             )
+            enc = _encode_dataset(data_loader, model)
+            enc["image_feats"] = enc["image_feats"].double()   # CPU float64 from here on
+            enc["text_feats"] = enc["text_feats"].double()
+            if space == "euclidean":
+                S.log_unit_norm(enc["image_feats"], f"{dname} image embeddings")
+                S.log_unit_norm(enc["text_feats"], f"{dname} caption embeddings")
+            encoded[dname] = enc
 
-            # Encode all images and captions.
-            encoded_data = _encode_dataset(data_loader, model)
-            image_feats = encoded_data["image_feats"].to(model.device)
-            text_feats = encoded_data["text_feats"].to(model.device)
-
-            image_ids = torch.tensor(encoded_data["image_ids"])
-            text_ids = torch.tensor(encoded_data["text_ids"])
-
-            # Text-to-image retrieval: make mapping as {text_id: [sorted image_ids]}
-            text_to_image_retr = {}
-
-            for _ids, _queries in zip(text_ids.split(256), text_feats.split(256)):
-                # Compute pairwise similarity depending on model type:
-                if isinstance(model, (HyCoCLIP,MERU)):
-                    scores = L.pairwise_inner(_queries, image_feats, model.curv.exp())
-                else:
-                    scores = _queries @ image_feats.T
-
-                # Scores are "higher is better" so sort their negative, and use
-                # that order to obtain image IDs per caption.
-                _retrieval_order = scores.argsort(dim=1, descending=True).cpu()
-                retrieved_image_ids = image_ids[_retrieval_order]
-
-                for _id, _image_ids in zip(_ids, retrieved_image_ids):
-                    text_to_image_retr[_id.item()] = _image_ids.tolist()
-
-            # Text-to-image retrieval: make mapping as {text_id: [sorted image_ids]}
-            image_to_text_retr = {}
-
-            for _ids, _queries in zip(image_ids.split(256), image_feats.split(256)):
-                if isinstance(model, (HyCoCLIP, MERU)):
-                    scores = L.pairwise_inner(_queries, text_feats, model.curv.exp())
-                else:
-                    scores = _queries @ text_feats.T
-
-                _retrieval_order = scores.argsort(dim=1, descending=True).cpu()
-                retrieved_text_ids = text_ids[_retrieval_order]
-
-                for _id, _text_ids in zip(_ids, retrieved_text_ids):
-                    image_to_text_retr[_id.item()] = _text_ids.tolist()
-
-            # Compute text-to-image and image-to-text recall@K for both datasets.
-            for _k in self._ks:
-                results_dict[f"{dname}_t2i_r{_k}"] = _compute_recall(
-                    text_to_image_retr, encoded_data["text_to_image_gt"], _k
-                )
-
-            for _k in self._ks:
-                results_dict[f"{dname}_i2t_r{_k}"] = _compute_recall(
-                    image_to_text_retr, encoded_data["image_to_text_gt"], _k
-                )
+        # Collect results per mode in this dict:
+        results_dict = {}
+        for m in modes:
+            score = S.score_fn(m, kappa)
+            rec = {}
+            for dname in self._datasets:
+                rec.update(recalls(encoded[dname], dname, score, self._ks))
+            results_dict.update({f"{m}_{k}": v for k, v in rec.items()})
+            results_dict[f"{m}_recall_mean"] = float(np.mean(list(rec.values())))
 
         return results_dict
+
+
+def recalls(enc: dict, dname: str, score, ks: list[int], chunk: int = S.RET_CHUNK) -> dict[str, float]:
+    """Text-to-image then image-to-text recall@k of one encoded dataset under one score."""
+    image_ids = torch.tensor(enc["image_ids"])
+    text_ids = torch.tensor(enc["text_ids"])
+    keep = max(ks)
+    t2i = S.rank(text_ids, enc["text_feats"], image_ids, enc["image_feats"], score, keep, chunk)
+    i2t = S.rank(image_ids, enc["image_feats"], text_ids, enc["text_feats"], score, keep, chunk)
+    res = {}
+    for k in ks:
+        res[f"{dname}_t2i_r{k}"] = _compute_recall(t2i, enc["text_to_image_gt"], k)
+    for k in ks:
+        res[f"{dname}_i2t_r{k}"] = _compute_recall(i2t, enc["image_to_text_gt"], k)
+    return res
 
 
 def _compute_recall(
@@ -157,7 +149,7 @@ def _compute_recall(
 @torch.inference_mode()
 def _encode_dataset(
     data_loader: CocoCaptions | Flickr30kCaptions,
-    model: HyCoCLIP | MERU | CLIPBaseline,
+    model,
 ):
     """
     Extract image-text features and their instance IDs using a given dataset

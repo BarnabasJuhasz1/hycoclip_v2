@@ -300,8 +300,12 @@ def main(_A: argparse.Namespace):
                     # inputs plus the annotated rows' hierarchy chains.
                     box_tokens = tokenizer(batch["box_text"])
                     hier_kwargs = hier_chain_model_inputs(batch, tokenizer)
-                    for _k in ("hier_index", "hier_rows", "hier_scores", "hier_pair_mask"):
-                        hier_kwargs[_k] = hier_kwargs[_k].to(device)
+                    if "box_area_ratio" in batch:
+                        # Only served when dataset.mapper.box_area_folder is set.
+                        hier_kwargs["box_area_ratio"] = batch["box_area_ratio"]
+                    for _k in ("hier_index", "hier_rows", "hier_scores", "hier_pair_mask", "box_area_ratio"):
+                        if _k in hier_kwargs:
+                            hier_kwargs[_k] = hier_kwargs[_k].to(device)
                     output_dict = model(batch["image"].to(device),
                                         batch["box_image"].to(device),
                                         tokens,

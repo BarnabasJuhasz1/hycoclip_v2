@@ -932,6 +932,7 @@ class HyCoCLIP(MERU):
         repulsion_r0: float = 0.5,
         entailment_cfg: DictConfig | None = None,
         alpha_init: float | None = None,
+        contrastive_logits: str = "distance",
     ):
         """
         Un-documented args are same as `MERU`.
@@ -943,11 +944,19 @@ class HyCoCLIP(MERU):
             repulsion_r0: Target minimum norm below which repulsion kicks in,
                 only used by the `*_repulsion_poly` losses.
             entailment_cfg: See `MERU.__init__`.
+            contrastive_logits: "distance" (-d_L, default) or "spatial_cosine"
+                (cosine of the spatial components); only read by
+                `loss_fn="hycoclip_loss"`.
         """
+        if contrastive_logits not in ("distance", "spatial_cosine"):
+            raise ValueError(f"Unknown contrastive_logits: {contrastive_logits!r}")
+        if contrastive_logits != "distance" and loss_fn != "hycoclip_loss":
+            raise ValueError(f"contrastive_logits={contrastive_logits!r} needs loss_fn='hycoclip_loss' (got {loss_fn!r}).")
         # Set before `super().__init__()`: it resolves `loss_fn` through this
         # class's `get_loss_fn`, which needs these already in place.
         self.repulsion_weight = repulsion_weight
         self.repulsion_r0 = repulsion_r0
+        self.contrastive_logits = contrastive_logits
 
         super().__init__(visual=visual,
                         textual=textual,
@@ -1045,8 +1054,10 @@ class HyCoCLIP(MERU):
         self, images: torch.Tensor, box_images: torch.Tensor,
         tokens: list[torch.Tensor], box_tokens: list[torch.Tensor],
         step: int = 0, total_steps: int = 1,
+        box_area_ratio: torch.Tensor | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        """`forward`, also returning the local Lorentz features it computed."""
+        """`forward`, also returning the local Lorentz features it computed.
+        `box_area_ratio` is only passed to the loss when given."""
         with torch.no_grad():
             # Clamp scaling factors such that they do not up-scale the feature norms.
             # Once `exp(scale) = 1`, they can simply be removed during inference.
@@ -1082,11 +1093,13 @@ class HyCoCLIP(MERU):
 
         # Compute all necessary loss components. All the loss functions in losses.py
         # are decorated with autocast to force a higher precision.
+        extra = {} if box_area_ratio is None else {"box_area_ratio": box_area_ratio}
         loss = self.loss_fn(
             image_feats, text_feats, box_image_feats, box_text_feats,
             all_image_feats, all_text_feats, _curv, self._rank, _scale,
             entail_weight=self.entail_weight, step=step, total_steps=total_steps,
             all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
+            **extra,
         )
 
         return loss, {"box_text_feats": box_text_feats, "text_feats": text_feats}
@@ -1335,7 +1348,8 @@ class HyCoCLIP(MERU):
             # Bind entailment_cfg so the loss uses the exact same aperture
             # mode (and, in domain mode, the same rho_min) that encode_image/
             # encode_text already applied via enforce_domain.
-            return partial(losses.hycoclip_loss, entailment_cfg=self.entailment_cfg)
+            return partial(losses.hycoclip_loss, entailment_cfg=self.entailment_cfg,
+                           contrastive_logits=self.contrastive_logits)
         elif loss_fn_name == "chordclip_loss":
             return losses.chordclip_loss
         elif loss_fn_name == "hycoclip_deep_loss":
@@ -1399,6 +1413,7 @@ class HyCoCLIPHierChain(HyCoCLIP):
         hier_rows: torch.Tensor | None = None,
         hier_scores: torch.Tensor | None = None,
         hier_pair_mask: torch.Tensor | None = None,
+        box_area_ratio: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         Args:
@@ -1406,10 +1421,14 @@ class HyCoCLIPHierChain(HyCoCLIP):
             hier_index: (n_ann, 4) position of row r / level k in `hier_tokens`.
             hier_rows: (n_ann,) local batch rows that carry a hierarchy.
             hier_scores, hier_pair_mask: (n_ann, 4) pair scores / valid pairs.
+            box_area_ratio: (B_local,) drawn-box area / image area, only served
+                when `dataset.mapper.box_area_folder` is set (see
+                `entailment_cfg.full_crop_threshold`).
             See `HyCoCLIP.forward` for the other args, and
             `webdataset_mapper.hier_chain_model_inputs` for how these are built.
         """
-        output, feats = self._forward_with_feats(images, box_images, tokens, box_tokens, step, total_steps)
+        output, feats = self._forward_with_feats(images, box_images, tokens, box_tokens, step, total_steps,
+                                                 box_area_ratio=box_area_ratio)
         if self.hier_cfg.box_text_floor_delta > 0:
             # Every local box text, annotated or not, so also when n_ann == 0.
             output["loss"] = output["loss"] + self.hier_cfg.box_text_floor_lambda * losses.box_text_floor_loss(

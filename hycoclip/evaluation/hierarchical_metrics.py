@@ -2,22 +2,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import torch
 from loguru import logger
-from torch.nn import functional as F
-from torch.utils.data import DataLoader
-from tqdm import tqdm
 import pickle
+
+import torch
 from collections import defaultdict
 import networkx as nx
 import csv
 
-from hycoclip import lorentz as L
-from hycoclip.evaluation.catalog import DatasetCatalog
+from hycoclip.evaluation import scoring as S
 from hycoclip.evaluation.class_names import CLASS_NAMES
-from hycoclip.models import HyCoCLIP, MERU, CLIPBaseline
 from hycoclip.tokenizer import Tokenizer
-from hycoclip.evaluation.classification import ZeroShotClassificationEvaluator, _encode_dataset
+from hycoclip.evaluation.classification import ZeroShotClassificationEvaluator
 import nltk
 nltk.download('wordnet')
 from nltk.corpus import wordnet as wn
@@ -94,6 +90,23 @@ def hierarchical_based_metrics(predicted_labels, true_labels, ancestor_indices, 
     return tree_induced_error, least_common_ancestor, jaccard, hierarchical_precision, hierarchical_recall, predicted_labels.size(0)
 
 
+class ImageNetHierarchy:
+    """The WordNet inputs of the hierarchical metrics (synset order, ancestor indices, is-a graph), loaded once."""
+
+    KEYS = ("TIE", "LCA", "J", "PH", "RH")
+
+    def __init__(self):
+        self.synset_order = pickle.load(open(IMAGENET_SYNSET_ORDER, "rb"))
+        self.ancestors = pickle.load(open(ANCESTOR_INDICES, "rb"))
+        self.graph = create_nx_graph_from_edges(IMAGENET_WORDNET_GRAPH)
+
+    def metrics(self, preds, labels) -> dict[str, float]:
+        """Per-image means of TIE / LCA / Jaccard / hierarchical precision / recall."""
+        tie, lca, jac, hp, hr, n = hierarchical_based_metrics(
+            preds, labels, self.ancestors, self.graph, self.synset_order)
+        return dict(zip(self.KEYS, (tie / n, lca / n, jac / n, hp / n, hr / n)))
+
+
 class HierarchicalMetricsEvaluator(ZeroShotClassificationEvaluator):
     """
     Evaluate model performance on Hierarchical metrics:
@@ -102,123 +115,38 @@ class HierarchicalMetricsEvaluator(ZeroShotClassificationEvaluator):
     3. Jaccard Similarity
     4. Hierarchical Precision
     5. Hierarchical Recall
+
+    Class embeddings, image encoding (batch size 64, as zero-shot classification) and
+    scores are those of `ZeroShotClassificationEvaluator` / `hycoclip.evaluation.scoring`.
+    Results are keyed `<mode>_TIE`, `<mode>_LCA`, `<mode>_J`, `<mode>_PH`, `<mode>_RH`
+    (one dataset, ImageNet, is expected).
     """
 
-    def __init__(
-        self,
-        datasets_and_prompts: dict[str, list[str]],
-        data_dir: str | Path,
-        image_size: int = 224,
-    ):
-        """
-        Args:
-            datasets_and_prompts: Dictionary mapping between dataset name and
-                a list of prompt templates to fill using its class names. Add
-                a single `{}` in prompt to fill with class name. Datasets
-                should be among supported datasets in `DatasetCatalog`.
-            data_dir: Path to directory containing sub-directories of all datasets
-                that are supported by the dataset catalog.
-            image_size: Resize and crop images to this size for evaluation. We
-                resize the smaller image edge (keeping aspect ratio same) using
-                bicubic interpolation, and take a square center crop.
-        """
-        super().__init__(datasets_and_prompts, data_dir, image_size)
-
     @torch.inference_mode()
-    def __call__(self, model: HyCoCLIP | MERU | CLIPBaseline) -> dict[str, float]:
+    def __call__(self, model) -> dict[str, float]:
         model = model.eval()
+        space = S.embedding_space(model)
+        modes = S.resolve_modes(space, self._modes)
+        kappa = S.curvature(model)
+        logger.info(f"Hierarchical metrics: {space} model, kappa={kappa}, modes={modes}")
         tokenizer = Tokenizer()
-
-        imagenet_synset_order = pickle.load(open(IMAGENET_SYNSET_ORDER, 'rb'))
-        ancestor_indices = pickle.load(open(ANCESTOR_INDICES, 'rb'))
-        graph = create_nx_graph_from_edges(IMAGENET_WORDNET_GRAPH)
+        hierarchy = ImageNetHierarchy()
 
         results_dict = {}
-
         for dname, prompts in self._datasets_and_prompts.items():
             class_names = CLASS_NAMES[dname]
+            classifier = S.class_embeddings(model, tokenizer, class_names, prompts)
+            image_feats, labels = self._encode_images(model, dname)
 
-            # Collect text features of each class.
-            all_class_feats: list[torch.Tensor] = []
-
-            for i, name in enumerate(class_names):
-                class_prompts = [_pt.format(name) for _pt in prompts]
-
-                class_prompt_tokens = tokenizer(class_prompts)
-                class_feats = model.encode_text(class_prompt_tokens, project=False)
-
-                if isinstance(model, (HyCoCLIP, MERU)):
-                    # Ensemble in the tangent space, then project to Hyperboloid.
-                    class_feats = class_feats.mean(dim=0)
-                    class_feats = class_feats * model.textual_alpha.exp()
-                    class_feats = L.exp_map0(class_feats, model.curv.exp())
-                else:
-                    # Ensemble prompt features: normalize -> average -> normalize.
-                    class_feats = F.normalize(class_feats, dim=-1)
-                    class_feats = class_feats.mean(dim=0)
-                    class_feats = F.normalize(class_feats, dim=-1)
-
-                all_class_feats.append(class_feats)
-
-            # shape: (num_classes, embed_dim)
-            classifier = torch.stack(all_class_feats, dim=0)
-            
-            # Extract image features and labels from the test split of required dataset.
-            loader = DataLoader(
-                DatasetCatalog.build(
-                    dname, self._data_dir, "test", self._image_transform
-                ),
-                batch_size=128,
-            )
-  
-            image_feats, labels = _encode_dataset(loader, model, project=True)
-
-            # Features returned by this function will be on CPU, move to device:
-            image_feats = image_feats.to(model.device)
-
-            # Measure model performance according to accuracy metric of the dataset.
-            total_tie = 0
-            total_lca = 0
-            total_jaccard = 0
-            total_hier_precision = 0
-            total_hier_recall = 0
-            total_val_size = 0
-
-            # Evaluate in small batches of 256 instances.
-            for _feats, _labels in tqdm(zip(image_feats.split(256), labels.split(256)), desc=f"Calculating scores"):
-                # Compute pairwise similarity depending on model type:
-                if isinstance(model, (HyCoCLIP, MERU)):
-                    scores = L.pairwise_inner(_feats, classifier, model.curv.exp())
-                else:
-                    scores = _feats @ classifier.T
-
-                predicted_labels = scores.argmax(dim=-1)
-                tree_induced_error, least_common_ancestor, jaccard, hierarchical_precision, hierarchical_recall, b_size = hierarchical_based_metrics(
-                    predicted_labels, 
-                    _labels, 
-                    ancestor_indices, 
-                    graph, 
-                    imagenet_synset_order
-                    )
-                total_tie += tree_induced_error
-                total_lca += least_common_ancestor
-                total_jaccard += jaccard
-                total_hier_precision += hierarchical_precision
-                total_hier_recall += hierarchical_recall
-
-                total_val_size += b_size
-            
-            avg_tie = total_tie / total_val_size
-            avg_lca = total_lca / total_val_size
-            avg_jaccard = total_jaccard / total_val_size
-            avg_hier_precision = total_hier_precision / total_val_size
-            avg_hier_recall = total_hier_recall / total_val_size
-
-            logger.info(
-                f"Hierarchical evaluation: {dname}, {len(image_feats)} images, "
-                f"{len(class_names)} classes \n[tie score: {avg_tie:.3f}, lca score: {avg_lca:.3f}, "
-                f"jaccard similarity: {avg_jaccard:.3f}, hierarchical precision: {avg_hier_precision:.3f}, "
-                f"hierarchical recall: {avg_hier_recall:.3f}] "
-            )
+            for m in modes:
+                preds = S.predict(image_feats, classifier, S.score_fn(m, kappa))
+                res = hierarchy.metrics(preds, labels)
+                results_dict.update({f"{m}_{k}": v for k, v in res.items()})
+                logger.info(
+                    f"Hierarchical evaluation: {dname}, {len(image_feats)} images, "
+                    f"{len(class_names)} classes, mode {m} \n[tie score: {res['TIE']:.3f}, lca score: {res['LCA']:.3f}, "
+                    f"jaccard similarity: {res['J']:.3f}, hierarchical precision: {res['PH']:.3f}, "
+                    f"hierarchical recall: {res['RH']:.3f}] "
+                )
 
         return results_dict

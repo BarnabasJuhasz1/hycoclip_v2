@@ -8,6 +8,12 @@
 
 """
 Evaluate a trained model using implementations from `hycoclip.evaluation` module.
+
+Scores come from `hycoclip.evaluation.scoring`, shared with scripts/eval_*_modes.py:
+hyperbolic models (MERU subclasses of hycoclip.models / hycoclip.models2) are scored by
+Lorentz distance ("dist", default) and optionally by angle ("ang"); Euclidean CLIP models by
+cosine ("ang"). Any other model class is an error. Result keys are prefixed by the mode,
+e.g. `dist_imagenet`, `ang_coco_t2i_r5`, `dist_TIE`.
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ from hydra.utils import instantiate
 from loguru import logger
 
 from hycoclip.config import LazyConfig, LazyFactory
+from hycoclip.evaluation import scoring
 from hycoclip.utils.checkpointing import CheckpointManager
 
 
@@ -33,6 +40,9 @@ _AA("--output-json", default=None,
     help="Write results_dict as JSON here (e.g. for scripts/compare_arms.py "
          "to read). Defaults to 'eval_<config-basename>.json' next to "
          "--checkpoint-path.")
+_AA("--modes", default=None,
+    help="Comma-separated scoring rules, e.g. 'dist,ang'. Default: 'dist' for hyperbolic models, "
+         "'ang' for Euclidean CLIP models. See hycoclip/evaluation/scoring.py.")
 
 
 def main(_A: argparse.Namespace):
@@ -45,6 +55,8 @@ def main(_A: argparse.Namespace):
     # Create evaluation and training config objects.
     _C_TRAIN = LazyConfig.load(_A.train_config)
     _C = LazyConfig.load(_A.config)
+    if _A.modes is not None:
+        _C.evaluator.modes = [m.strip() for m in _A.modes.split(",") if m.strip()]
     logger.info(OmegaConf.to_yaml(_C))
 
     print("C_TRAIN: ", _C_TRAIN)
@@ -59,7 +71,10 @@ def main(_A: argparse.Namespace):
     # is free to modify the model weights (e.g. remove projection layers).
     evaluator = instantiate(_C.evaluator)
     model = LazyFactory.build_model(_C_TRAIN, device).eval()
-    CheckpointManager(model=model).load(_A.checkpoint_path)
+    step = CheckpointManager(model=model).load(_A.checkpoint_path)
+    space = scoring.embedding_space(model)   # TypeError for an unrecognised model class
+    logger.info(f"model={type(model).__module__}.{type(model).__name__} space={space} "
+                f"kappa={scoring.curvature(model)} step={step}")
 
     results_dict = evaluator(model)
 

@@ -404,6 +404,7 @@ def entailment_loss(
     step: int = 0, total_steps: int = 1,
     all_image_feats=None, all_text_feats=None,
     all_box_image_feats=None, all_box_text_feats=None, _rank: int = 0,
+    box_area_ratio=None,
 ):
     """
     HyCoCLIP entailment loss: text/box-text should entail their matching
@@ -429,6 +430,10 @@ def entailment_loss(
             independent of world_size) rather than silently shrinking to
             the per-GPU local shard. Ignored (may be left None) for every
             other mode.
+        box_area_ratio: (B_local,) drawn-box area / image area. Required
+            when `cfg.full_crop_threshold` is set: rows with ratio >=
+            threshold get a 0 box_image -> image hinge, still divided by
+            B_local. Ignored otherwise.
 
     Returns:
         Dict with the four named positive-term components and their combined
@@ -488,7 +493,17 @@ def entailment_loss(
 
     _cross_image_angle = L.oxy_angle(box_image_feats, image_feats, _curv)
     _box_image_ap = aperture(box_image_feats, _curv, cfg.aperture, local_theta)
-    cross_image_entailment_loss = torch.clamp(_cross_image_angle - _box_image_ap, min=0).mean()
+    _cross_image_hinge = torch.clamp(_cross_image_angle - _box_image_ap, min=0)
+    # Optional (`full_crop_threshold`, default off): a near-full crop is not a
+    # more general view of the image, so its box_image -> image hinge is zeroed.
+    # The mean still divides by B_local, so the other rows keep their weight.
+    full_crop_threshold = cfg.get("full_crop_threshold", None)
+    if full_crop_threshold is not None:
+        if box_area_ratio is None:
+            raise ValueError("entailment_cfg.full_crop_threshold is set but no box_area_ratio was given "
+                             "(dataset.mapper.box_area_folder must be set).")
+        _cross_image_hinge = _cross_image_hinge * (box_area_ratio.to(_cross_image_hinge.device) < full_crop_threshold)
+    cross_image_entailment_loss = _cross_image_hinge.mean()
 
     _cross_text_angle = L.oxy_angle(box_text_feats, text_feats, _curv)
     _box_text_ap = aperture(box_text_feats, _curv, cfg.aperture, local_theta)
@@ -741,9 +756,14 @@ def meru_loss(image_feats, text_feats, all_image_feats, all_text_feats, _curv, _
 #     }
 
 @torch.autocast(device_type=_device_type, dtype=_cast_dtype, enabled=_enable_autocast)
-def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats, _curv, _rank, _scale, entail_weight=1.0, entailment_cfg=None, step=0, total_steps=1, all_box_image_feats=None, all_box_text_feats=None):
+def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_image_feats, all_text_feats, _curv, _rank, _scale, entail_weight=1.0, entailment_cfg=None, step=0, total_steps=1, all_box_image_feats=None, all_box_text_feats=None, contrastive_logits="distance", box_area_ratio=None):
     """
     Computes the HyCoCLIP loss.
+
+    `contrastive_logits` picks the contrastive similarity: "distance" (default,
+    -d_L) or "spatial_cosine" (cosine of the spatial components). Both are
+    multiplied by `_scale`. The entailment terms are the same in both cases.
+    `box_area_ratio` is passed on to `entailment_loss` (see `full_crop_threshold`).
 
     `step`/`total_steps` only matter when `entailment_cfg.aperture.mode ==
     "domain"` (they drive the `theta_max` anneal) or `entailment_cfg.negatives.
@@ -762,10 +782,20 @@ def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_
         entailment_cfg = DEFAULT_ENTAILMENT_CFG
 
     # Compute logits for contrastive loss.
-    image_logits = -L.pairwise_dist(image_feats, all_text_feats, _curv)
-    text_logits = -L.pairwise_dist(text_feats, all_image_feats, _curv)
-    box_image_logits = -L.pairwise_dist(box_image_feats, all_text_feats, _curv)
-    box_text_logits = -L.pairwise_dist(box_text_feats, all_image_feats, _curv)
+    if contrastive_logits == "distance":
+        image_logits = -L.pairwise_dist(image_feats, all_text_feats, _curv)
+        text_logits = -L.pairwise_dist(text_feats, all_image_feats, _curv)
+        box_image_logits = -L.pairwise_dist(box_image_feats, all_text_feats, _curv)
+        box_text_logits = -L.pairwise_dist(box_text_feats, all_image_feats, _curv)
+    elif contrastive_logits == "spatial_cosine":
+        def _cos(x, y):
+            return nn.functional.normalize(x, dim=-1) @ nn.functional.normalize(y, dim=-1).T
+        image_logits = _cos(image_feats, all_text_feats)
+        text_logits = _cos(text_feats, all_image_feats)
+        box_image_logits = _cos(box_image_feats, all_text_feats)
+        box_text_logits = _cos(box_text_feats, all_image_feats)
+    else:
+        raise ValueError(f"Unknown contrastive_logits: {contrastive_logits!r}")
 
     # Compute cross entropy loss: we compute log probabilities and take the
     # diagonal elements as targets: image[i] should match text[i] in batch.
@@ -787,7 +817,7 @@ def hycoclip_loss(image_feats, text_feats, box_image_feats, box_text_feats, all_
         entailment_cfg, step=step, total_steps=total_steps,
         all_image_feats=all_image_feats, all_text_feats=all_text_feats,
         all_box_image_feats=all_box_image_feats, all_box_text_feats=all_box_text_feats,
-        _rank=_rank,
+        _rank=_rank, box_area_ratio=box_area_ratio,
     )
 
     loss = contrastive_loss
