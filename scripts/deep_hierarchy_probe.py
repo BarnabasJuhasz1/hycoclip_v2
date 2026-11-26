@@ -218,9 +218,8 @@ def hier_records(shards, use_proposed: bool) -> list[dict]:
 
 
 def hier_extract(label, checkpoint, train_config, records, out_npz, device, batch_size, init_seed):
+    # meru-mode arms (hycoclip_vanila) are extracted too; cmd_hierchain then reports hier_order_stats only
     model, train_cfg, iteration, theta_eval = _load_arm(checkpoint, train_config, device, init_seed)
-    if model.entailment_cfg.aperture.mode != "domain":
-        raise ValueError(f"{label}: hierchain needs a domain-mode arm")
     keys = [r["id"] for r in records]
     tokenizer = Tokenizer()
     payload = {"sample_key": np.array(keys, dtype=object), "curv": np.float64(model.curv.exp().item()),
@@ -292,6 +291,30 @@ def hier_stats(npz, hier_cfg) -> list[tuple[str, str, float]]:
     return rows
 
 
+def hier_order_stats(npz) -> list[tuple[str, str, float]]:
+    """The loss-free rows of hier_stats (valid fractions, order rates, median u) for an arm whose aperture
+    mode has no chain loss (meru; check_hier_chain_cfg): the same valid-pair mask, pair l = (child H_l,
+    parent H_{l+1}) with H_0 = box_text, and the same u = losses.hier_radius."""
+    curv = torch.tensor(float(npz["curv"]))
+    u = {p: losses.hier_radius(torch.from_numpy(npz[f"{p}/spatial"]), curv) for p in HIER_POSITIONS}
+    if "caption/spatial" in npz.files:
+        u["caption"] = losses.hier_radius(torch.from_numpy(npz["caption/spatial"]), curv)
+    valid = torch.from_numpy(npz["valid"])
+    n_ann = valid.shape[0]
+    rows = [("n_ann", "all", n_ann), ("proposed_frac", "all", float(npz["proposed"].mean())),
+            ("theta_eval_deg", "all", math.degrees(float(npz["theta_eval"])))]
+    for l in range(4):
+        sel = valid[:, l]
+        n_valid = int(sel.sum())
+        order = u[HIER_POSITIONS[l + 1]][sel] < u[HIER_POSITIONS[l]][sel]
+        rows.append(("valid_frac", f"pair{l}", n_valid / max(1, n_ann)))
+        rows.append(("order_rate_u_parent_lt_u_child", f"pair{l}",
+                     order.float().mean().item() if n_valid else float("nan")))
+    for pos, x in u.items():
+        rows.append(("median_u", pos, x.median().item()))
+    return rows
+
+
 def cmd_hierchain(_A):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_proposed = _A.chain == "proposed"
@@ -304,11 +327,14 @@ def cmd_hierchain(_A):
         if _A.force or not os.path.exists(npz_path):
             hier_extract(label, checkpoint, train_config, records, npz_path, device, _A.batch_size, _A.init_seed)
         npz = np.load(npz_path, allow_pickle=True)
-        train_cfg = LazyConfig.load(str(npz["train_config_path"]))
-        hier_cfg = losses.check_hier_chain_cfg(train_cfg.get("hier", default_hier),
-                                               OmegaConf.create(json.loads(str(npz["aperture_cfg"]))))
+        aperture_cfg = OmegaConf.create(json.loads(str(npz["aperture_cfg"])))
+        if aperture_cfg.mode == "domain":
+            train_cfg = LazyConfig.load(str(npz["train_config_path"]))
+            rows = hier_stats(npz, losses.check_hier_chain_cfg(train_cfg.get("hier", default_hier), aperture_cfg))
+        else:
+            rows = hier_order_stats(npz)
         it = int(npz["checkpoint_iteration"])
-        for stat, key, value in hier_stats(npz, hier_cfg):
+        for stat, key, value in rows:
             out_rows.append((label, str(it), _A.chain, stat, key, f"{value:.6g}"))
     os.makedirs(os.path.dirname(os.path.abspath(_A.tsv)) or ".", exist_ok=True)
     with open(_A.tsv, "w") as f:
