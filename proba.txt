@@ -1,16 +1,94 @@
-INSIDE CLIP INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False and hier_sample_type is set to HierarchySampleType.ALL
-INSIDE MERU INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False
-Initialized HyCoCLIP with loss function: hycoclip_loss
-Use boxes: True, Use hierarchies: False
-INSIDE CLIP INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False and hier_sample_type is set to HierarchySampleType.ALL
-INSIDE MERU INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False
-Initialized HyCoCLIP with loss function: hycoclip_loss
-Use boxes: True, Use hierarchies: False
-INSIDE CLIP INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False and hier_sample_type is set to HierarchySampleType.ALL
-INSIDE MERU INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False
-Initialized HyCoCLIP with loss function: hycoclip_loss
-Use boxes: True, Use hierarchies: False
-INSIDE CLIP INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False and hier_sample_type is set to HierarchySampleType.ALL
-INSIDE MERU INIT, USE BOXES AND HIERARCHIES IS SET TO: False and False
-Initialized HyCoCLIP with loss function: hycoclip_loss
-Use boxes: True, Use hierarchies: False
+
+
+
+ZERO SHOT CLASSIFICATION
+submit_job_hyco.sh --gpus 1 --time "1:00:00" --conda-env hycoclipFT --program 
+"python scripts/evaluate.py --config configs/eval_zero_shot_classification.py 
+   --checkpoint-path /leonardo_scratch/fast/IscrC_TBSP/anja/output/training/c12_hierchain/checkpoint_00020000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/fixed/c12_hierchain.py"
+
+
+RETRIEVAL
+submit_job_hyco.sh --gpus 1 --time "00:10:00" --conda-env hycoclipFT --program 
+"python scripts/evaluate.py --config configs/eval_zero_shot_retrieval.py 
+    --checkpoint-path /leonardo_scratch/fast/IscrC_TBSP/anja/output/training/c12_hierchain/checkpoint_00020000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/fixed/c12_hierchain.py"
+
+~/bin/submit_job.sh --time 00:20:00 --conda-env hycoclipFT  --program 
+"python scripts/evaluate.py --config configs/eval_hierarchical_metrics.py 
+    --checkpoint-path /leonardo_scratch/fast/IscrC_TBSP/anja/output/training/c12_hierchain/checkpoint_00020000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/fixed/c12_hierchain.py"
+
+submit_job_hyco.sh --gpus 1 --time "00:05:00" --conda-env hycoclipFT --program 
+
+
+spatial_norm_dist.py
+submit_job_hyco.sh --gpus 1 --time "00:30:00" --conda-env hycoclipFT --program 
+"python3 scripts/spatial_norm_dist.py 
+    --checkpoint-path /leonardo_scratch/fast/IscrC_TBSP/anja/output/training/c12_hierchain/checkpoint_00020000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/fixed/c12_hierchain.py
+  --dist-save-path /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/output_validation/c12_hierchain"
+
+
+~/bin/submit_job_hyco.sh --gpus 1 --time 0:05:00 --conda-env hycoclipFT   --job-name m9   --program "python scripts/extract_embeddings.py  --checkpoint /leonardo_scratch/large/userexternal/astanic0/anja/checkpoints/backup/training/hycoclip_vanila/checkpoint_0002000
+0.pth    --train_config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/arms/m0.py --n-samples 1000 --out outpu
+t_validation/cmp_ARM_n1000_m5.npz"
+
+
+
+
+
+
+
+
+ ~/bin/submit_job_hyco.sh --gpus 4 --time 7:00:00 --conda-env hycoclipFT   --job-name curv2   --program 
+ "python scripts/train.py --config configs/fixed/hycoclip_c20.py \
+  --output-dir /leonardo_scratch/fast/IscrC_TBSP/anja/output/training/hycoclip_c20 \
+  --num-gpus 4 --checkpoint-period 10000"
+
+
+
+python scripts/evaluate.py --config configs/eval_zero_shot_classification.py 
+    --checkpoint-path /leonardo_scratch/large/userexternal/astanic0/anja/checkpoints/backup/training/hycoclip_vanila/checkpoint_00090000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/train_hycoclip_vit_b.py
+
+
+
+
+~/bin/submit_job.sh --time 00:20:00 --conda-env hycoclipFT  --program 
+"python3 scripts/evaluate.py --config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/eval_zero_shot_classification_imagenet_sun397.py
+    --checkpoint-path /leonardo_work/IscrC_HyCo-V2/shared/checkpoints/backup/training/hyco_deep_prop_repuls/checkpoint_00090000.pth
+    --train-config /leonardo/home/userexternal/astanic0/IscrC_TBSP/fast/anja/repo/hycoclip_v2/configs/train_hycoclip_deep_prop_repulsion_poly_vit_b.py"
+
+
+
+
+
+
+GPU time estimates (ViT-B, single A100 on Leonardo)
+1. Zero-shot retrieval — COCO + Flickr30k
+The retrieval evaluator processes images one at a time (no batch accumulation in the encode loop), which is slower than classification:
+
+COCO: 5k images → ~10 min
+Flickr30k: 1k images → ~2-3 min
+Reserve: --time=00:30:00, 1 GPU — fits comfortably in a debug session too.
+
+2. Zero-shot classification — without ImageNet (17 datasets)
+Text encoding: 1 forward pass per class×prompt combo (varies by dataset, total ~10k calls) → ~5 min
+Image encoding batched at 128: ~170k total images → ~15-25 min
+Note: pcam has 32k images and sun397/resisc45 are big — they dominate
+Reserve: --time=01:00:00, 1 GPU — regular job, not debug (30 min might be tight)
+
+3. Hierarchical metrics — ImageNet only (lab desktop)
+This task has two bottlenecks, not one:
+
+Image encoding (50k ImageNet val images): ~10-15 min on a decent desktop GPU, 1-2 hours on CPU
+nx.shortest_path_length called per-sample in Python loop (50k calls on the WordNet graph): ~10-20 min CPU, independent of GPU
+Also: line 22 does nltk.download('wordnet') at import — needs internet or NLTK data pre-cached. Make sure ~/nltk_data/corpora/wordnet exists on your lab machine.
+
+Total on lab desktop with GPU: ~30-40 min. Without GPU: could be 2+ hours.
+
+4. Zero-shot classification with ImageNet (lab desktop)
+50k images + 1000 classes × 7 prompts text encoding
+With GPU: ~15-20 min total
+Without GPU: ~1-2 hours
