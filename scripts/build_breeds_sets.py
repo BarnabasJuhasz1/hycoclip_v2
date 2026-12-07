@@ -11,7 +11,7 @@ superclasses in sorted order. Input: the hierarchy files of github.com/MadryLab/
 imagenet_class_hierarchy/modified/. A superclass's ImageNet classes = source + target subclasses
 (20 for Entity-13, 8 for Entity-30).
 
-    python scripts/build_breeds_sets.py --breeds-dir /leonardo_scratch/large/userexternal/astanic0/anja/datasets/breeds
+    python scripts/build_breeds_sets.py --breeds-dir /leonardo_scratch/fast/IscrC_HyCo-V2/anja/datasets/breeds
 """
 import argparse
 import json
@@ -21,7 +21,7 @@ import networkx as nx
 import numpy as np
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--breeds-dir", default="/leonardo_scratch/large/userexternal/astanic0/anja/datasets/breeds")
+parser.add_argument("--breeds-dir", default="/leonardo_scratch/fast/IscrC_HyCo-V2/anja/datasets/breeds")
 
 ROOT = "n00001740"
 SETS = {"entity13": dict(level=3, n_sub=20), "entity30": dict(level=4, n_sub=8)}
