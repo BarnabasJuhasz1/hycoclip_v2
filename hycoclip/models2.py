@@ -23,6 +23,7 @@ import hycoclip.utils.distributed as dist
 from hycoclip import lorentz as L
 from hycoclip import losses
 from hycoclip.encoders.text_encoders import TransformerTextEncoder
+from hycoclip.tokenizer import pad_to_multiple
 
 # from fast.projects.amsterdam.InternVL.internvl_chat_llava.llava.model.multimodal_encoder.eva_clip.modeling_evaclip import contrastive_loss
 from enum import Enum
@@ -96,6 +97,9 @@ class CLIPBaseline(nn.Module):
         # Get rank of current GPU process for gathering features.
         self._rank = dist.get_rank()
         self.loss_fn = losses.clip_loss
+        # Length bucket for `encode_text` (None = pad to the batch's longest).
+        # Not a parameter or buffer: checkpoints are unaffected.
+        self.text_pad_multiple = None
 
         if use_hierarchies:
             self.forward = self.forward_with_extra_samples
@@ -129,25 +133,35 @@ class CLIPBaseline(nn.Module):
 
         return image_feats
 
-    def encode_text(self, tokens: list[torch.Tensor], project: bool):
+    def encode_text(self, tokens: list[torch.Tensor] | torch.Tensor, project: bool):
         """
         Args:
             tokens: List of tensors, each containing text tokens. Tensors may have
-                variable length (they will be padded internally).
+                variable length (they will be padded internally). Or one `(B, L)`
+                tensor that is already truncated and right-padded with zeros
+                (`hycoclip.tokenizer.pad_tokens`, e.g. built in the DataLoader
+                workers when `train.tokenize_in_workers=True`).
             project: Project features to a unit hypersphere through L2 normalization.
         """
 
-        # Truncate tokens that are longer than context_length:
-        for idx, inst_tokens in enumerate(tokens):
-            if len(inst_tokens) > self.textual.context_length:
-                eot_token = inst_tokens[-1]
-                inst_tokens = inst_tokens[: self.textual.context_length]
-                inst_tokens[-1] = eot_token
-                tokens[idx] = inst_tokens
+        if isinstance(tokens, torch.Tensor):
+            tokens = tokens.to(self.device, non_blocking=True)
+        else:
+            # Truncate tokens that are longer than context_length:
+            for idx, inst_tokens in enumerate(tokens):
+                if len(inst_tokens) > self.textual.context_length:
+                    eot_token = inst_tokens[-1]
+                    inst_tokens = inst_tokens[: self.textual.context_length]
+                    inst_tokens[-1] = eot_token
+                    tokens[idx] = inst_tokens
 
-        # Pad all tokens on the right.
-        tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
-        tokens = tokens.to(self.device)
+            # Pad all tokens on the right.
+            tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
+            tokens = tokens.to(self.device)
+
+        # Optional extra right-padding to a length bucket (set by scripts/train.py
+        # from `train.compile.text_pad_multiple`); exact, see `pad_to_multiple`.
+        tokens = pad_to_multiple(tokens, self.textual.context_length, self.text_pad_multiple)
 
         # shape: (batch_size, context_length, textual.width)
         text_feats = self.textual(tokens)

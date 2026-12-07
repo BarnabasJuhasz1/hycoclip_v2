@@ -12,7 +12,9 @@
 Train a HyCoCLIP, MERU or CLIP model based on parameters specified by a config file.
 """
 import argparse
+import faulthandler
 import json
+import signal
 import time
 import random
 from pathlib import Path
@@ -25,7 +27,8 @@ from omegaconf import OmegaConf
 # from torch.cuda import amp
 import torch.amp as amp
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.tensorboard import SummaryWriter
+# SummaryWriter is imported inside main(): torch.utils.tensorboard imports TensorFlow
+# when it is installed, and spawned DataLoader workers re-import this module.
 
 import hycoclip.utils.distributed as dist
 from hycoclip import diagnostics
@@ -122,10 +125,15 @@ def main(_A: argparse.Namespace):
     # -------------------------------------------------------------------------
     #   BASIC SETUP FOR TRAINING JOB.
     # -------------------------------------------------------------------------
+    # `kill -USR2 <pid>` prints every thread's Python stack to stderr (the job
+    # log), e.g. to see where a rank waits during an NCCL hang; py-spy/gdb
+    # cannot attach on the compute nodes (ptrace is not permitted).
+    faulthandler.register(signal.SIGUSR2, all_threads=True)
+
     # Create a config object and perform common setup.
     _C = LazyConfig.load(_A.config)
     _C = LazyConfig.apply_overrides(_C, _A.overrides)
-    
+
     # Initialize WandDB logger
     # wandb = initialize_wandb_logger(_C)
 
@@ -173,6 +181,20 @@ def main(_A: argparse.Namespace):
 
     model = LazyFactory.build_model(_C, device)
 
+    # Optional torch.compile of the two encoders (train.compile, off by default).
+    # nn.Module.compile() compiles in place, so parameter names -- and the
+    # checkpoints' state_dict keys -- are unchanged. Done here and not in
+    # LazyFactory.build_model because evaluation scripts build models from the
+    # same training configs and must not compile.
+    compile_cfg = _C.train.get("compile", None)
+    if compile_cfg:
+        core = model.module if isinstance(model, DistributedDataParallel) else model
+        core.text_pad_multiple = compile_cfg.get("text_pad_multiple", None)
+        for name in ("visual", "textual"):
+            if compile_cfg.get(name, False):
+                getattr(core, name).compile()
+        logger.info(f"train.compile: {dict(compile_cfg)}")
+
     use_hierarchies = _C.model.use_hierarchies
     if use_hierarchies:
         use_boxes = True
@@ -213,6 +235,7 @@ def main(_A: argparse.Namespace):
 
     # Create tensorboard writer, only in main process.
     if dist.is_main_process():
+        from torch.utils.tensorboard import SummaryWriter
         tboard = SummaryWriter(log_dir=_A.output_dir)
 
     # Optional periodic diagnostics (see hycoclip.diagnostics) on a held-out
@@ -264,7 +287,9 @@ def main(_A: argparse.Namespace):
             # Get image and text (tokens) from batch and pass through model.
 
 
-            tokens = tokenizer(batch["text"])
+            # `*_tokens` / `hier_inputs` are only in the batch when the workers
+            # tokenized it (train.tokenize_in_workers, hycoclip/data/collate.py).
+            tokens = batch["text_tokens"] if "text_tokens" in batch else tokenizer(batch["text"])
 
             if use_hierarchies:
                             
@@ -298,8 +323,9 @@ def main(_A: argparse.Namespace):
                 if "hier_mask" in batch:
                     # HierChainGroundedMapper + HyCoCLIPHierChain: the base box
                     # inputs plus the annotated rows' hierarchy chains.
-                    box_tokens = tokenizer(batch["box_text"])
-                    hier_kwargs = hier_chain_model_inputs(batch, tokenizer)
+                    box_tokens = batch["box_text_tokens"] if "box_text_tokens" in batch else tokenizer(batch["box_text"])
+                    hier_kwargs = (dict(batch["hier_inputs"]) if "hier_inputs" in batch
+                                   else hier_chain_model_inputs(batch, tokenizer))
                     if "box_area_ratio" in batch:
                         # Only served when dataset.mapper.box_area_folder is set.
                         hier_kwargs["box_area_ratio"] = batch["box_area_ratio"]
@@ -314,7 +340,7 @@ def main(_A: argparse.Namespace):
                                         total_steps=_C.train.num_iterations,
                                         **hier_kwargs)
                 elif use_boxes:
-                    box_tokens = tokenizer(batch["box_text"])
+                    box_tokens = batch["box_text_tokens"] if "box_text_tokens" in batch else tokenizer(batch["box_text"])
                     output_dict = model(batch["image"].to(device),
                                         batch["box_image"].to(device),
                                         tokens,

@@ -13,6 +13,8 @@ in absence of multi-GPU or CPU mode, and fall back to sensible default behavior.
 """
 from __future__ import annotations
 
+import datetime
+import os
 from typing import Callable
 
 import torch
@@ -110,6 +112,11 @@ def _job_worker(
             world_size=world_size,
             rank=global_rank,
             device_id=torch.device("cuda", local_rank),
+            # HYCO_PG_TIMEOUT_S shortens the collective timeout (default 600 s,
+            # torch's NCCL default) so that a hang is reported -- and, with
+            # TORCH_NCCL_TRACE_BUFFER_SIZE set, the flight recorder dumped --
+            # within a short debug job.
+            timeout=datetime.timedelta(seconds=int(os.environ.get("HYCO_PG_TIMEOUT_S", "600"))),
         )
     except Exception as e:
         logger.error(f"Error launching processes, dist URL: {dist_url}")

@@ -155,3 +155,41 @@ class Tokenizer:
         word = " ".join(word)
         self.cache[token] = word
         return word
+
+
+def pad_tokens(tokens: list[torch.Tensor], context_length: int) -> torch.Tensor:
+    """
+    Truncate and right-pad a list of token tensors into one `(B, L)` tensor,
+    exactly as `CLIPBaseline.encode_text` does for a list: a sequence longer
+    than `context_length` keeps its first `context_length` tokens with the last
+    one replaced by its [EOT] token; then zero-padding on the right to the
+    longest sequence. Unlike `encode_text`, the input tensors are not modified.
+    An empty list gives a `(0, 1)` tensor.
+    """
+    out = []
+    for inst_tokens in tokens:
+        if len(inst_tokens) > context_length:
+            eot_token = inst_tokens[-1]
+            inst_tokens = inst_tokens[:context_length].clone()
+            inst_tokens[-1] = eot_token
+        out.append(inst_tokens)
+    if not out:
+        return torch.zeros((0, 1), dtype=torch.int32)
+    return torch.nn.utils.rnn.pad_sequence(out, batch_first=True)
+
+
+def pad_to_multiple(tokens: torch.Tensor, context_length: int, multiple: int | None) -> torch.Tensor:
+    """
+    Right-pad `(B, L)` token ids with zeros to the next multiple of `multiple`
+    (capped at `context_length`); a no-op when `multiple` is falsy. The text
+    transformer is causal and features are read at the [EOT] position (the
+    argmax), so the extra positions do not change any output: they only reduce
+    the number of distinct shapes a compiled text encoder sees.
+    """
+    if not multiple:
+        return tokens
+    length = tokens.shape[1]
+    target = min(context_length, -(-length // multiple) * multiple)
+    if target <= length:
+        return tokens
+    return torch.nn.functional.pad(tokens, (0, target - length))

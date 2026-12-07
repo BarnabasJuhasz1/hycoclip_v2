@@ -234,7 +234,20 @@ class LazyFactory:
         # - DataLoader collects batch_size samples total (not per worker) from all workers
         batch_size = cfg.train.total_batch_size // dist.get_world_size()
         num_workers = cfg.train.num_workers
-        
+
+        collate_fn = LazyFactory.safe_collate  # Added for HyCoCLIP_V2
+        if cfg.train.get("tokenize_in_workers", False):
+            # Tokenize in the workers (adds `text_tokens`/`box_text_tokens`/
+            # `hier_inputs`); see hycoclip/data/collate.py.
+            from hycoclip.data.collate import TokenizingCollate
+            collate_fn = TokenizingCollate(context_length=cfg.model.textual.context_length)
+
+        # Worker start method (train.dataloader_mp_context, default None = fork).
+        # "spawn" starts the workers as fresh interpreters instead of forking the
+        # training process, which by then runs CUDA/NCCL/OpenMP threads; the
+        # vendored PHyCLIP/gromov trainer spawns its workers the same way.
+        mp_context = cfg.train.get("dataloader_mp_context", None)
+
         return DataLoader(
             dataset,
             num_workers=num_workers,
@@ -242,8 +255,8 @@ class LazyFactory:
             persistent_workers=(num_workers > 0),
             drop_last=True,
             pin_memory=True,
-            # Added for HyCoCLIP_V2
-            collate_fn=LazyFactory.safe_collate
+            collate_fn=collate_fn,
+            multiprocessing_context=mp_context if num_workers > 0 else None,
         )
 
     @staticmethod
@@ -266,7 +279,17 @@ class LazyFactory:
 
             # Optionally add FP16 compression hook with AMP.
             if cfg.train.amp and cfg.train.ddp_fp16_compression:
-                model.register_comm_hook(state=None, hook=ddph.fp16_compress_hook)
+                if cfg.train.get("ddp_fp16_builtin_hook", False):
+                    # Same compression as ddph.fp16_compress_hook (cast to fp16,
+                    # divide by world size, all-reduce, copy back into the fp32
+                    # bucket), implemented in C++: no Python and no GIL in the
+                    # autograd thread for every gradient bucket. Both 4-GPU hangs
+                    # captured on 2026-11-26 had a rank stuck inside the Python
+                    # hook's dist.all_reduce (see _jobs/speed/).
+                    from torch.distributed import BuiltinCommHookType
+                    model._register_builtin_comm_hook(BuiltinCommHookType.FP16_COMPRESS)
+                else:
+                    model.register_comm_hook(state=None, hook=ddph.fp16_compress_hook)
 
         return model
 
