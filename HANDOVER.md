@@ -32,6 +32,13 @@ iterations (90k for the long ones).
 
 ## 2. Where the results stand (read these first)
 
+- **All results in one file:** `results/RESULTS.md` in the repo, with its figures in
+  `results/figs/`. A copy is in `/leonardo_scratch/fast/IscrC_HyCo-V2/anja/handover/results/`,
+  which HyCo-V2 members can read. It covers:
+  - downstream, lexical and geometry tables of the most important models, plus the 90k checkpoints and the ablations;
+  - distance-to-origin distributions and the paper / per-sample cone figures;
+  - the fast-path validation and a raw-file index.
+  - Regenerate with `python output_validation/results_2026-12-07/build_results.py`.
 - **Main report (facts only, self-contained HTML with plots):**
   `output_validation/report_2026-11-26/REPORT.html` (`REPORT.md` next to it). It covers
   the significant models and 3-seed means for c12, U1 and U1_noscore.
@@ -101,7 +108,7 @@ Git:
 - `anja` contains everything up to 2026-12-07.
 - The old experiment branches `v2` (June, one debugging commit) and `inner_product` (May,
   inner-product logits) were **not** merged. `inner_product` changes the loss.
-- `anja` is 12 commits ahead of `origin/anja` and has not been pushed yet.
+- `anja` is on GitHub (`origin/anja`, github.com/BarnabasJuhasz1/hycoclip_v2; pushed 2026-12-07). `git log origin/anja..anja` lists any local commits not pushed yet.
 
 ## 4. Where the files are on Leonardo
 
@@ -194,4 +201,4 @@ Speed: one 20k run takes ~2.8 h (U1 ~3.0 h); a 90k run takes ~12.4 h (U1 ~13.4 h
   - the negative-term weight late in training.
 - HierarCaps cone AUC falls with the chain loss (0.98 → 0.69–0.73), although the angle-only
   AUC stays ~0.96. The radius term looks like the cause (see the score split in the main report).
-- Decide what to migrate to HyCo-V2 before TBSP storage expires (Section 5) and push `anja` to GitHub.
+- Decide what to migrate to HyCo-V2 before TBSP storage expires (Section 5).

@@ -27,7 +27,7 @@ human-facing hand-over is `HANDOVER.md`. Read it for results, data locations and
 |---|---|
 | repo | `/leonardo_scratch/fast/IscrC_TBSP/anja/repo/hycoclip_v2` (fast TBSP, readable only by IscrC_TBSP members) |
 | job scripts | `/leonardo_scratch/fast/IscrC_TBSP/anja/_jobs/` (not in git) |
-| results, reports | `output_validation/` (gitignored). Main reports: `report_2026-11-26/REPORT.{md,html}`, `meeting_2026-11-04/REPORT.html` |
+| results, reports | `results/RESULTS.md` (committed, portable: all key tables + figures in `results/figs/`, built by `output_validation/results_2026-12-07/build_results.py` from `report_2026-11-26/REPORT.md`); `output_validation/` (gitignored): `report_2026-11-26/REPORT.{md,html}`, `meeting_2026-11-04/REPORT.html` |
 | docs | `docs/` (gitignored): `CONVENTIONS.md` (3 radius conventions), `RUNS_SUMMARY.md` (loss formulas, c1–c17), `HIERARCHY_LOSSES_APERTURE.md`, `SPEED_AND_HANG_2026-11-26.md` |
 | round-1 runs | `/leonardo_scratch/fast/IscrC_TBSP/anja/output/training/<arm>/` (some entries are symlinks into the HyCo-V2 copy) |
 | round-2 + older runs | `/leonardo_scratch/fast/IscrC_HyCo-V2/anja/output/{training,training_moved}/<arm>/` (copy of `$SCRATCH`, verified 2026-12-07) |
@@ -93,4 +93,4 @@ checkpoints. Never write anything you want to keep there. Since 2026-12-07 all j
 - Round 1 and 2 are done: 20k arms, 3 seeds for c12/U1/U1_noscore, 90k runs for vanila/CLIP/U1/U1_noscore, U1_noscore sensitivity.
 - Headline: domain cones + negatives beat HyCoCLIP at 20k, but HyCoCLIP vanila is better at 90k on most downstream metrics. U1 wins on HyperLex but loses HierarCaps cone AUC.
 - Fast path validated at 20k: hycoclip_vanila_20k_fast evals are within seed noise. Job scripts: `_jobs/train_resilient.sh`. Details: `docs/SPEED_AND_HANG_2026-11-26.md`.
-- Open: migrate the TBSP storage (repo, env, `_jobs`, GRIT, `output_validation`) to HyCo-V2 before ~2027-06; push `anja` to GitHub (`origin` = github.com/BarnabasJuhasz1/hycoclip_v2).
+- Open: migrate the TBSP storage (repo, env, `_jobs`, GRIT, `output_validation`) to HyCo-V2 before ~2027-06. `anja` is on GitHub (`origin` = github.com/BarnabasJuhasz1/hycoclip_v2, pushed 2026-12-07); check `git log origin/anja..anja` for unpushed commits.
